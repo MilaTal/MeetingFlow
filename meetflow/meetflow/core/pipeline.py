@@ -61,7 +61,7 @@ from . import protokol_poteri                  # потерянные при п�
 from .team_sync import sync_people
 from ..connectors.team_shared import team_shared_state
 from .dates import due_text, lenient_date
-from .draft_checks import clean_document, run_code_checks
+from .draft_checks import clean_document, run_code_checks, перенести_реестр_вниз
 from .morph import supported_due
 from .guard import classify, filter_text, line_verdict
 from .security import injection_hits, looks_like_injection
@@ -2750,6 +2750,8 @@ class MeetingPipeline:
                                 protocol_md = protocol_md.rstrip() + "\n\n" + _добавка
                 except Exception as exc:  # noqa: BLE001 — дополнение пропусков не должно ронять сохранённый протокол
                     self.step_failed(project_id, meeting_id, "Дополнение пропусков", exc)
+                # 29.11 (п8 владелицы, зеркало Планёрки): реестр после повествования, контроль-блок в самый конец.
+                protocol_md = перенести_реестр_вниз(protocol_md)
                 self.s.update("meetings", meeting_id, protocol_md=protocol_md, protocol_built_at=built,
                               built_from=[s["name"] for s in srcs], build_note=_примечание)
                 # паспорт принятого протокола (12.11.2026): после пересборки сверяем числа и фразы; расхождение —

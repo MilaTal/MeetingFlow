@@ -195,3 +195,38 @@ def clean_document(md: str) -> tuple[str, list[dict]]:
     out = "\n".join(keep)
     out = re.sub(r"\n{3,}", "\n\n", out)
     return out + ("\n" if md.endswith("\n") else ""), hits
+
+
+def перенести_реестр_вниз(protocol_md: str) -> str:
+    """Зеркало Планёрки (29.11.2026, п8 владелицы): реестр задач — сразу после повествования, служебный
+    контроль-блок («Контроль качества»/«Правки по замечаниям») — в САМЫЙ КОНЕЦ, после реестра. Только позиция;
+    строки/колонки не трогаются. Идемпотентно. Заголовки MeetFlow: «Поставленные на встрече»/«Оперативные задачи»."""
+    nl = "\n"
+
+    def _заголовок_задач(ln: str) -> bool:
+        t = re.sub(r"^#+\s*", "", ln.strip()).strip().strip("*").rstrip(":").strip().lower().replace("ё", "е")
+        return (t in ("задачи", "реестр поставленных задач", "открытые задачи", "поставленные на встрече",
+                      "оперативные задачи") or t.startswith("поставленные на"))
+
+    lines = (protocol_md or "").split(nl)
+    start = next((i for i, ln in enumerate(lines) if _заголовок_задач(ln)), None)
+    if start is None:
+        return protocol_md
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        s = lines[j].strip()
+        if s.startswith("#") and not _заголовок_задач(lines[j]):
+            end = j
+            break
+    task_block = lines[start:end]
+    rest = lines[:start] + lines[end:]
+    while rest and not rest[-1].strip():
+        rest.pop()
+    while task_block and not task_block[-1].strip():
+        task_block.pop()
+    служебный = next((i for i, ln in enumerate(rest)
+                      if ln.strip().startswith("## Контроль качества")
+                      or ln.strip().startswith("## Правки по замечаниям")), None)
+    if служебный is None:
+        return nl.join(rest + [""] + task_block).rstrip() + nl
+    return nl.join(rest[:служебный] + [""] + task_block + [""] + rest[служебный:]).rstrip() + nl
