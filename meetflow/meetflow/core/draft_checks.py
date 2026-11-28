@@ -220,13 +220,29 @@ def перенести_реестр_вниз(protocol_md: str) -> str:
             break
     task_block = lines[start:end]
     rest = lines[:start] + lines[end:]
+    # Служебные блоки вынимаются целиком (оба), хвостовые пустые строки обрезаются у всех частей —
+    # потому идемпотентно (эталон Планёрки): повторный вызов не накапливает пустые строки перед реестром.
+    service, out = [], []
+    i = 0
+    while i < len(rest):
+        s = rest[i].strip()
+        if s.startswith("## Контроль качества") or s.startswith("## Правки по замечаниям"):
+            j = i + 1
+            while j < len(rest) and not rest[j].strip().startswith("## "):
+                j += 1
+            service += rest[i:j]
+            i = j
+        else:
+            out.append(rest[i])
+            i += 1
+    rest = out
     while rest and not rest[-1].strip():
         rest.pop()
     while task_block and not task_block[-1].strip():
         task_block.pop()
-    служебный = next((i for i, ln in enumerate(rest)
-                      if ln.strip().startswith("## Контроль качества")
-                      or ln.strip().startswith("## Правки по замечаниям")), None)
-    if служебный is None:
-        return nl.join(rest + [""] + task_block).rstrip() + nl
-    return nl.join(rest[:служебный] + [""] + task_block + [""] + rest[служебный:]).rstrip() + nl
+    while service and not service[-1].strip():
+        service.pop()
+    parts = rest + [""] + task_block
+    if service:
+        parts += [""] + service
+    return nl.join(parts).rstrip() + nl
