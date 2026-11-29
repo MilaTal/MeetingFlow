@@ -28,6 +28,29 @@ from .obshchee import Ctx, iso_dt, loads, ru_date
 from ...core.intake import автозапуск_включён  # общий выключатель автозапуска (28.10.2026)
 
 STARTED = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+# X2 (аудит 29.11): размер папки uploads прежде обходился rglob+stat на КАЖДЫЙ запрос мониторинга (каждые 30 с/вкладку).
+# Кэш 60 с по пути — как РАЗМЕР_ПАПКИ_НЕ_ЧАЩЕ_С у ПЛ (monitoring.py) / ERP (project_status.py).
+_РАЗМЕР_ПАПКИ_КЭШ: dict = {}
+_РАЗМЕР_ПАПКИ_НЕ_ЧАЩЕ_С = 60.0
+
+# X5/X3 (аудит 29.11): состояние общей «Команды»/базы голосов (открытие SQLite + ~8 count) и обход папки-приёмника
+# (SMB rglob) прежде шли на каждый запрос мониторинга. TTL-кэш по ключу: между запросами одного цикла опроса —
+# прежний результат. Только чтение панели; настройки/приёмник работают со свежими данными напрямую.
+_СОСТОЯНИЕ_КЭШ: dict = {}
+_СОСТОЯНИЕ_ЗАМОК = threading.Lock()
+
+
+def _кэш_состояния(ключ: str, секунд: float, построить):
+    сейчас = time.time()
+    with _СОСТОЯНИЕ_ЗАМОК:
+        запись = _СОСТОЯНИЕ_КЭШ.get(ключ)
+        if запись and сейчас - запись[0] < секунд:
+            return запись[1]
+    значение = построить()
+    with _СОСТОЯНИЕ_ЗАМОК:
+        _СОСТОЯНИЕ_КЭШ[ключ] = (сейчас, значение)
+    return значение
 TECH = "technical"
 
 
@@ -275,18 +298,14 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
             return {}
 
     def journal_rows(days: int) -> list[dict]:
+        # X1 (аудит 29.11): прежде журнал читался ЦЕЛИКОМ (read_text().splitlines()[-20000:]) на каждый запрос
+        # мониторинга (usage + llm_cost + verify-строки = 3 полных чтения каждые 30 с/вкладку). Теперь — общий
+        # кэшированный lc.строки_журнала (память по mtime+size, как ПЛ/ERP kesh_faylov.строки_журнала): файл
+        # перечитывается только когда дописан, между запросами — прежние строки.
         edge = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
-        rows = []
-        p = pipe.journal.path
-        if p and Path(p).exists():
-            for line in Path(p).read_text(encoding="utf-8", errors="replace").splitlines()[-20000:]:
-                try:
-                    x = json.loads(line)
-                except ValueError:
-                    continue
-                if str(x.get("ts") or "") >= edge:
-                    rows.append(x)
-        return rows
+        from ...connectors.shared import llm_cost as lc
+        rows = lc.строки_журнала(pipe.journal.path) if pipe.journal.path else []
+        return [x for x in rows if str(x.get("ts") or "") >= edge]
 
     def usage(days: int = 7) -> dict:
         rows = [x for x in journal_rows(days) if x.get("purpose") not in ("retry",)]
@@ -313,7 +332,16 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
     def dir_size(p: Path) -> int:
         if p.is_file():
             return p.stat().st_size
-        return sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) if p.is_dir() else 0
+        if not p.is_dir():
+            return 0
+        ключ = str(p)
+        сейчас = time.time()
+        запись = _РАЗМЕР_ПАПКИ_КЭШ.get(ключ)
+        if запись and сейчас - запись[0] < _РАЗМЕР_ПАПКИ_НЕ_ЧАЩЕ_С:
+            return запись[1]
+        размер = sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+        _РАЗМЕР_ПАПКИ_КЭШ[ключ] = (сейчас, размер)
+        return размер
 
     @r.get("/project-status/monitoring")
     def monitoring(request: Request):
@@ -341,7 +369,7 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
             threading.Thread(target=_обновить_проверку, name="mf-probe", daemon=True).start()
         today = date.today().isoformat()
         day_ago = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
-        ws = intake.state(pid) if pid else {}
+        ws = _кэш_состояния(f"intake_state:{pid}", 30.0, lambda: intake.state(pid)) if pid else {}  # X3: SMB-обход ≤1/30 с
         wf = {"folder": ws.get("folder") or "", "folder_source": "задана на экране" if ws.get("folder") else "",
               "poll_every_sec": ws.get("interval") or 60, "poll_every_source": {"задана на экране": "задано на мониторинге",
                                                                                "по умолчанию": "по умолчанию"}.get(
@@ -377,7 +405,7 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
         roles = {x["role"]: x["n"] for x in store.q("SELECT role, COUNT(*) AS n FROM accounts WHERE COALESCE(active,1)=1 GROUP BY role")}
         vb_path = store.get_setting("voice_base_path") or os.environ.get("VOICE_BASE_PATH") or ""
         from ...connectors.voice_base import voice_base_state
-        vb = voice_base_state(vb_path or None)
+        vb = _кэш_состояния(f"voice_base:{vb_path}", 30.0, lambda: voice_base_state(vb_path or None))  # X5: TTL 30 с
         protocols_14 = store.q("SELECT COUNT(*) AS n FROM meetings WHERE protocol_built_at>=?",
                                ((datetime.now() - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%S"),))[0]["n"]
         failed = store.q("SELECT COUNT(*) AS n FROM build_queue WHERE status='failed' AND finished_at>=?",
@@ -391,7 +419,8 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
         ts = {}
         try:
             from ...connectors.team_shared import team_shared_state
-            t0 = team_shared_state(voice_base_path=vb_path or None)
+            t0 = _кэш_состояния(f"team_shared:{vb_path}", 30.0,
+                                lambda: team_shared_state(voice_base_path=vb_path or None))  # X5: TTL 30 с
             ts = {"enabled": bool(t0.get("enabled")) and bool(store.get_setting("team_shared_param", None, True)),
                   "param": bool(store.get_setting("team_shared_param", None, True)), "env_off": t0.get("enabled") is False,
                   "file_found": bool(t0.get("ok")), "reason": "" if t0.get("ok") else (t0.get("detail") or ""), "last_error": ""}
