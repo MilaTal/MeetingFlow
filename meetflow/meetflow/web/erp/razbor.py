@@ -27,8 +27,10 @@ FIELD_OF = {"held_task": "ungrounded_task", "task_doubt": "ungrounded_task", "as
             "mass_closing": "status", "review_finding": "review_finding", "member_note": "member_note",
             "held_recording": "held_recording", "waiting_tools": "held_recording", "department_mismatch": "responsible",
             "suspicious_source": "suspicious_source", "source_kind": "source_kind", "stopped_by_limit": "build_failed",
-            "limit_cut": "build_failed", "rebuild_kept": "rebuild_order", "project_undetermined": "project_hint"}
+            "limit_cut": "build_failed", "rebuild_kept": "rebuild_order", "project_undetermined": "project_hint",
+            "possible_no_addressee": "possible_assignment"}   # P0-5 (29.11): истёкшее возможное без адресата — карточка
 VIEW_OF = {"ungrounded_task": "tasks", "duplicate_task": "tasks", "due_date": "tasks", "status": "tasks",
+           "possible_assignment": "tasks",
            "member_note": "tasks", "build_failed": "tasks", "rebuild_order": "tasks", "responsible": "people",
            "person": "people", "held_recording": "people", "voice_hint": "people", "project_hint": "projects",
            "agreement_doubt": "agree", "agreement_replace": "agree", "agreement_close": "agree",
@@ -156,6 +158,10 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
                                    for x in (p.get("candidates") or [])], answers=["accept", "custom"])
         elif kind in ("held_recording", "waiting_tools"):
             out.update(current_value=p.get("file") or "", proposed_value=c["title"], answers=["accept", "reject"])
+        elif kind == "possible_no_addressee":
+            # P0-5 (29.11): истёкшее «Возможное поручение» без адресата — человек решает «в задачу» / «не задача».
+            out.update(current_value=p.get("text") or c["title"], proposed_value="в задачу",
+                       evidence_quote=p.get("quote") or "", answers=["accept", "reject"])
         else:
             out.update(current_value=c["title"], answers=["reject"])
         return out
@@ -218,6 +224,21 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
             # (`rejected`), но протокол, задачи и правила памяти не меняются — в отличие от `reject` у замечания, который
             # удаляет карточку. Пересборка встречи тоже не ставится.
             return resolve(c["id"], u, CardStatus.REJECTED, resolution="Закрыто системно — без правки протокола")
+        if kind == "possible_no_addressee":
+            # P0-5 (29.11): решение по истёкшему «Возможному» без адресата. Строка уже ИСТЕКЛО — обход проверить_открыта:
+            # «в задачу» заводит задачу встречи, «не задача» закрывает строку (зеркало Планёрки/ERP).
+            pa = store.get("possible_assignments", p.get("possible_id")) if p.get("possible_id") else None
+            if not pa:
+                return resolve(c["id"], u, CardStatus.REJECTED, resolution="строка не найдена")
+            if act in ("accept", "confirm"):
+                tid = pipe.reg.add(pa["project_id"], pa.get("text") or "", (pa.get("responsible") or "").strip() or None,
+                                   None, pa.get("quote") or "", pa.get("due") or None,
+                                   (pa.get("meeting_date") or "")[:10] or None)
+                store.update("tasks", tid, source_meeting_id=pa.get("meeting_id"))
+                store.update("possible_assignments", pa["id"], state=vp.В_ЗАДАЧУ, task_id=tid, decided_by=who, decided_at=now())
+                return resolve(c["id"], u, CardStatus.ACCEPTED, resolution="в задачу")
+            store.update("possible_assignments", pa["id"], state=vp.НЕ_ЗАДАЧА, decided_by=who, decided_at=now())
+            return resolve(c["id"], u, CardStatus.REJECTED, resolution="не задача")
         if kind == "member_note":
             tid = p.get("task_id")
             if act == "accept" and tid and store.get("tasks", tid):
@@ -339,7 +360,7 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
     @r.get("/razbor")
     def razbor(request: Request):
         ctx.need_admin(request)
-        vp.истечь(store)
+        vp.истечь(store, reg=pipe.reg, cards=pipe.cards)   # P0-5: не молча — повышение/карточка человеку
         # 24.11.2026, решение владелицы: в блоках «Срок» и «Задачи и замечания» — 30 самых новых открытых, остальные
         # закрываются нейтрально. Идемпотентно.
         from ...core import cards_cap
@@ -477,7 +498,7 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
     @r.get("/possible-assignments")
     def possible(request: Request, state: str = "", reason: str = "", date_from: str = "", date_to: str = "", q: str = ""):
         ctx.need_admin(request)
-        vp.истечь(store)
+        vp.истечь(store, reg=pipe.reg, cards=pipe.cards)   # P0-5: не молча — повышение/карточка человеку
         extra, args = ctx.scope_sql(request)
         rows = store.q("SELECT * FROM possible_assignments WHERE 1=1" + extra + " ORDER BY COALESCE(meeting_date,'') DESC, id",
                        args)

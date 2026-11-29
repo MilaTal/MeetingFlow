@@ -68,14 +68,33 @@ def разделить_после_сборки(store: Store, reg, project_id: in
     return moved
 
 
-def истечь(store: Store, today: date | None = None) -> int:
+def истечь(store: Store, today: date | None = None, *, reg=None, cards=None) -> int:
+    """P0-5 (29.11, зеркало Планёрки/ERP): неразобранные строки старше срока не истекают МОЛЧА. С адресатом —
+    повышение в задачу по правилу; без адресата — карточка человеку «задача или нет» (kind possible_no_addressee).
+    Без reg/cards — прежнее «истекло» (обратная совместимость). Решение владелицы 29.11: остановить молчаливое истечение."""
     days = срок_дней(store)
     if days <= 0:
         return 0
     edge = (datetime.combine(today or date.today(), datetime.min.time()) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
-    rows = store.q("SELECT id FROM possible_assignments WHERE state=? AND created_at<?", (НОВОЕ, edge))
+    rows = store.q("SELECT * FROM possible_assignments WHERE state=? AND created_at<?", (НОВОЕ, edge))
     for r in rows:
-        store.update("possible_assignments", r["id"], state=ИСТЕКЛО, decided_by="система", decided_at=now())
+        метка = f"срок {days} дн."
+        if reg is not None and есть_адресат(r.get("responsible")):
+            try:
+                в_задачу(store, reg, r, f"система: повышение по правилу ({метка})")
+                continue
+            except Exception:  # noqa: BLE001 — повышение не важнее сохранённой строки; fallback — карточка
+                pass
+        if cards is not None:
+            cards.open(r.get("project_id"), "possible_no_addressee",
+                       f"Возможное поручение без адресата, срок разбора истёк ({метка}): «{(r.get('text') or '')[:80]}»",
+                       {"possible_id": r["id"], "text": r.get("text") or "", "quote": r.get("quote") or "",
+                        "reason": r.get("reason") or "", "responsible_heard": r.get("responsible") or ""},
+                       meeting_id=r.get("meeting_id"))
+            store.update("possible_assignments", r["id"], state=ИСТЕКЛО,
+                         decided_by=f"система: карточка человеку ({метка})", decided_at=now())
+        else:
+            store.update("possible_assignments", r["id"], state=ИСТЕКЛО, decided_by="система", decided_at=now())
     return len(rows)
 
 
