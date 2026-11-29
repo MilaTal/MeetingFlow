@@ -65,6 +65,23 @@ async function решитьВРазборе(источник, номера, де
   return итог;
 }
 
+// P0-2 (Z4, 29.11, зеркало Планёрки/ERP): read-only список «Отсеянные» — отсевы стражей triage видны человеку
+// (кандидат/причина/страж), без card-floods и без действий (минимальное вовлечение). Источник /razbor/otsevy.
+async function loadAndRenderOtsevy() {
+  const $n = document.getElementById("rz-otsevy-n");
+  const $list = document.getElementById("rz-otsevy-list");
+  if (!$list) return;
+  let д;
+  try { д = await api("/razbor/otsevy", { auth: true }); }
+  catch (e) { $list.textContent = "Не удалось загрузить список отсевов."; return; }
+  const items = д.items || [];
+  if ($n) $n.textContent = д.total || items.length || "";
+  if (!items.length) { $list.textContent = "Отсевов нет — все кандидаты приняты или понижены в «под вопросом»."; return; }
+  $list.innerHTML = `<table class="agreements-table rz-table"><thead><tr><th>Встреча</th><th>Кандидат</th><th>Причина отсева</th><th>Страж</th></tr></thead><tbody>`
+    + items.map(к => `<tr><td>${к.meeting_id ?? ""}</td><td>${esc(к.описание || "")}<div class="page-sub">${esc((к.цитата || "").slice(0, 160))}</div></td><td>${esc(к.причина || "")}</td><td>${esc(к.этап || "")}</td></tr>`).join("")
+    + `</tbody></table>`;
+}
+
 async function renderRazbor(rest) {
   const вид = ВИДЫ_РАЗБОРА.some(([в]) => в === (rest || [])[0]) ? rest[0] : "all";
   const мой = location.hash;
@@ -100,9 +117,14 @@ async function renderRazbor(rest) {
     ${вид === "people" ? `<div class="page-sub rz-note">${isSuperAdmin()
       ? `Подсказку голоса лучше решить на слух: «Прослушать и решить» в карточке открывает этого говорящего на странице <a href="#services/voice-review" data-rz-voice>«Разбор голосов»</a>.`
       : "Прослушать голос может суперадминистратор на странице «Разбор голосов»; без прослушивания подсказку решают кнопки карточки."}</div>` : ""}
-    <div id="conflicts-list" class="card empty-state" data-list="conflicts" data-list-item=".conflict-card">Загрузка…</div>`;
+    <div id="conflicts-list" class="card empty-state" data-list="conflicts" data-list-item=".conflict-card">Загрузка…</div>
+    ${isAdmin() ? `<details class="card card-output rz-otsevy" id="razbor-otsevy-wrap" style="margin-top:14px">
+      <summary class="doc-heading">Отсеянные кандидаты <span id="rz-otsevy-n" class="badge"></span></summary>
+      <div class="page-sub">Отсевы стражей triage (цитата без опоры / короткое / без адресата) — read-only, без действий. Каждый отсев виден; решение человека не требуется (минимальное вовлечение, P0-2 29.11).</div>
+      <div id="rz-otsevy-list" class="page-sub">Загрузка…</div></details>` : ""}`;
   // «Разбор голосов» у систем по разным адресам: в Планёрке — вкладка «Технических служб», в ERP — свой пункт меню
   document.querySelector("[data-rz-voice]")?.setAttribute("href", адресРазбораГолосов());
+  if (isAdmin()) { try { await loadAndRenderOtsevy(); } catch (e) { /* список отсевов не роняет Разбор */ } }
   document.getElementById("rz-clear-all")?.addEventListener("click", async () => {
     if (!(await confirmDialog(`Удалить все карточки — открытых ${д.total}? Уйдут насовсем и они, и решённые; журнал решений останется.`, "Удалить все"))) return;
     try { const r = await api("/razbor/cards/delete-all", { method: "POST", auth: true }); toast(`Удалено карточек: ${r.deleted}`); }

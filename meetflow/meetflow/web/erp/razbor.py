@@ -379,6 +379,27 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
     def razbor_count(request: Request):
         return {"total": razbor(request)["total"]}
 
+    @r.get("/razbor/otsevy")
+    def otsevy(request: Request):
+        """P0-2 (Z4, 29.11, зеркало Планёрки/ERP): read-only список «Отсеянные» — кандидаты, отсеянные стражами
+        triage (verdict='отсеяно' в журнале вызовов). Каждый отсев виден человеку (кандидат/причина/страж), без
+        card-floods и без действий (минимальное вовлечение). Источник — журнал CallJournal (пишется при сборке)."""
+        ctx.need_admin(request)
+        import json as _json
+        out = []
+        path = getattr(pipe.journal, "path", None)
+        if path and path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    rec = _json.loads(line)
+                except Exception:  # noqa: BLE001 — битая строка журнала не роняет список
+                    continue
+                if rec.get("purpose") == "triage" and rec.get("verdict") == "отсеяно":
+                    out.append({"meeting_id": rec.get("meeting_id"), "этап": "triage",
+                                "описание": rec.get("description") or "", "цитата": rec.get("quote") or "",
+                                "причина": ", ".join(rec.get("reasons") or [])})
+        return {"items": out[-200:], "total": len(out)}
+
     @r.post("/razbor/cards/delete-all")
     def cards_delete_all(request: Request):
         """Все карточки разом — тестовый режим (слово владелицы 19.11.2026: «карточки — все убрать сейчас»).
