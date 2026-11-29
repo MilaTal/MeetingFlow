@@ -2662,7 +2662,9 @@ class MeetingPipeline:
                     from . import pravka_po_zamechaniyam as пз
                     находки = пз.отобрать({"findings": rep.findings}, protocol_md)
                     if находки:
-                        sysm, user = пз.промпт(protocol_md, находки)
+                        # 29.11 (п2 владелицы, зеркало Планёрки): контекст источника → авто-правка атрибуции.
+                        sysm, user = пз.промпт(protocol_md, находки,
+                                               источник=пз.контекст_источника(safe_source.text, находки))
                         ответ = self._call(self.gen, budget, "fix_findings", sysm, user, meeting_id,
                                            primary_price=True)
                         патчи = (ответ.get("patches") if isinstance(ответ, dict)
