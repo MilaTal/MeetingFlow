@@ -235,6 +235,9 @@ def drop_missing(store, reg, meeting_id: int | None, meeting_date: str | None, k
         if из_секретаря(store, t["id"]):
             out.setdefault("kept_secretary", []).append(dict(t))
             continue                      # строка протокола секретаря пересборкой не заменяется (05.11.2026)
+        if из_переходящих_секретаря(store, t["id"]):
+            out.setdefault("kept_carryover", []).append(dict(t))
+            continue                      # B (29.11, зеркало ПЛ/ERP): переходящая секретаря из эталона не снимается
         цит = store.get("tasks", t["id"]).get("source_quote")
         # Служебная строка цитатой не считается (п. 8 записок ERP/Планёрки): она не доказывает, что работа ещё
         # есть в записи, — задача не держится ею от снятия и снимается как «не вошедшая»
@@ -278,6 +281,17 @@ def из_секретаря(store, task_id: int) -> bool:
     """Задача пришла строкой протокола секретаря: её пересборка не заменяет (решение разработчика 05.11.2026)."""
     return bool(store.q("SELECT 1 FROM task_history WHERE task_id=? AND source=? LIMIT 1",
                         (task_id, СЕКРЕТАРСКИЙ_ИСТОЧНИК)))
+
+
+ПЕРЕХОДЯЩИЙ_ИСТОЧНИК = "secretary_carryover"   # B (29.11): переходящая задача секретаря из эталона
+
+
+def из_переходящих_секретаря(store, task_id: int) -> bool:
+    """B (29.11, зеркало Планёрки/ERP `peresborka.из_переходящих_секретаря`): переходящая задача секретаря из эталона
+    не снимается пересборкой «не вошла»/«не прошла порог» — снятие только решением человека. Маркер — строка истории
+    источника `secretary_carryover` либо пометка «переходящая секретаря» в evidence_quote (как field_sources ПЛ/ERP)."""
+    return bool(store.q("SELECT 1 FROM task_history WHERE task_id=? AND (source=? OR evidence_quote LIKE ?) LIMIT 1",
+                        (task_id, ПЕРЕХОДЯЩИЙ_ИСТОЧНИК, "%переходящая секретаря%")))
 
 
 def возвращена_владелицей(store, task_id: int) -> bool:
