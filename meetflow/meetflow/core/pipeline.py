@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 import json
@@ -952,6 +953,19 @@ class MeetingPipeline:
         return out
 
     # ---------------------------------------------------------------- приём
+    def _карточка_адресата(self, project_id: int, meeting_id: int, task_id: int, d, g,
+                           reason: str = "addressee") -> None:
+        """Карточка «кто исполнитель?»: страж отклонил названного (адресат/объект или иная причина без выбора).
+
+        01.12.2026, слово владелицы (встреча 52): Фадеева была в задачах ответственной только потому, что звучала
+        адресатом. Задача остаётся без исполнителя; человек отвечает карточкой, выбор ставит исполнителя в неё же."""
+        self.cards.open(project_id, "assign_person",
+                        f"Кто исполнитель: {d.assignee} — {g.description[:100]}",
+                        {"task_id": task_id, "description": g.description, "quote": g.quote,
+                         "mention": d.assignee, "reason": reason, "marks": [], "candidates": []},
+                        meeting_id)
+        g.pending = None
+
     def _свести_дубли(self, meeting_id: int) -> list[int]:
         """Снять активные дубли задач этой встречи, отличающиеся «чуть-чуть» (слово владелицы 22.11.2026).
 
@@ -963,15 +977,30 @@ class MeetingPipeline:
                           "ORDER BY id", (meeting_id,))
         оставлены: list[dict] = []
         снято: list[int] = []
+        карточки_дублей: set[tuple] = set()
         for r in строки:
             дубль = next((k for k in оставлены
                           if похожи_как_дубли(r["description"] or "", k["description"] or "")), None)
             if дубль is None:
                 оставлены.append(dict(r))
                 continue
-            # Разные исполнители — разные поручения, даже если слова похожи.
+            # Разные исполнители — разные поручения, даже если слова похожи. Политику не меняем (решение владелицы
+            # «конфликт → не сливать»), но и НЕ МОЛЧА (слово 01.12.2026): одна карточка на пару — «та же формулировка,
+            # разные корректные исполнители»; если один из них был адресатом, его снимет страж до этой проверки.
             if (r["assignee"] or "").strip() and (дубль["assignee"] or "").strip() \
                     and r["assignee"] != дубль["assignee"]:
+                ключ = tuple(sorted((int(дубль["id"]), int(r["id"]))))
+                if ключ not in карточки_дублей:
+                    карточки_дублей.add(ключ)
+                    встреча = self.s.q("SELECT project_id FROM meetings WHERE id=?", (meeting_id,))
+                    if встреча:
+                        self.cards.open(int(встреча[0]["project_id"]), "duplicate_assignees",
+                                        f"Дубли с разными исполнителями: {дубль['assignee']} / {r['assignee']} — "
+                                        f"{(r['description'] or '')[:80]}",
+                                        {"task_ids": [int(дубль["id"]), int(r["id"])],
+                                         "assignees": [дубль["assignee"], r["assignee"]],
+                                         "description": r["description"]},
+                                        meeting_id)
                 оставлены.append(dict(r))
                 continue
             if (r["assignee"] or "").strip() and not (дубль["assignee"] or "").strip():
@@ -986,6 +1015,27 @@ class MeetingPipeline:
                                     f"дубль задачи {дубль['id']}: та же формулировка", by="сборка")
                 снято.append(r["id"])
         return снято
+
+    def _записать_asr_сводку(self, meeting_id: int, source_id: int, doc) -> None:
+        """Сводка распознавания рядом с расшифровкой — `.asr.json` (30.11.2026, зеркало ПЛ/ERP).
+
+        Пишется СРАЗУ после распознавания, ДО разбора по голосам: падение/снятие голосов не лишает встречу
+        подписи модели и устройства. Кладём в постоянную папку данных, а не рядом с записью: запись после
+        успешного прохода удаляется. Путь запоминаем в meta источника — выгрузка «Итоги распознавания»
+        читает сводку, если в meta полей не хватает."""
+        try:
+            папка = Path(self.journal.path).parent / "asr_sidecars"
+            папка.mkdir(parents=True, exist_ok=True)
+            путь = папка / f"встреча-{meeting_id}-источник-{source_id}.json"
+            meta = doc.meta or {}
+            путь.write_text(json.dumps({
+                "route": meta.get("route"), "model": meta.get("model"), "device": meta.get("device"),
+                "when": datetime.now().strftime("%d.%m.%Y %H:%M"),
+                "media_seconds": meta.get("media_seconds"), "elapsed_seconds": meta.get("elapsed_seconds"),
+            }, ensure_ascii=False), encoding="utf-8")
+            doc.meta["asr_sidecar"] = str(путь)
+        except Exception:  # noqa: BLE001 — сводка не важнее самой расшифровки
+            logger.warning("Сводка распознавания не записана (встреча id=%s, источник %s)", meeting_id, source_id)
 
     def _снять_не_людей(self, project_id: int, meeting_id: int, team, текст_записи: str = "") -> list[str]:
         """Снять исполнителей, которые не человек «Команды» и не известный отдел.
@@ -1017,14 +1067,23 @@ class MeetingPipeline:
             ок = (m.person is not None or (m.via == "department_without_head" and bool(m.candidates))
                   or кто_н in люди or кто_н in отделы or все_люди)
             if ок:
-                # 24.11.2026: человек из «Команды» тоже снимается, если фамилия в записи — компания или роль
-                if not (текст_записи and упомянут_компанией(текст_записи, кто)):
+                # 24.11.2026 — «название компании/роль»; 01.12.2026 (реверс-аудит, п.3): догоняющая проверка
+                # «объект/адресат — не исполнитель» («с Фадеевой», «у Фадеевой») в формулировке или цитате.
+                # Иначе старые записи, заведённые до фикса ворот, живут с ошибкой навсегда.
+                from .ispolnitel_strazh import упомянут_объектом as _объектом
+                строка = self.s.get("tasks", t["id"]) or {}
+                фам = кто.split()[0] if кто else ""
+                объект = bool(фам) and (_объектом(строка.get("description") or "", фам)
+                                        or _объектом(строка.get("source_quote") or "", фам))
+                компания = bool(текст_записи and упомянут_компанией(текст_записи, кто))
+                if not объект and not компания:
                     continue
+                причина = ("в записи это название компании или роль, а не человек" if компания else
+                           "назван адресатом/объектом («с …», «у …»), а не исполнителем")
                 self.s.update("tasks", t["id"], assignee=None)
                 try:
                     self.reg._history(t["id"], t["status"], t["status"], "meeting",
-                                      f"исполнитель снят: «{кто}» — в записи это название компании или роль, "
-                                      "а не человек")
+                                      f"исполнитель снят: «{кто}» — {причина}")
                 except Exception:  # noqa: BLE001 — история не должна ронять проверку
                     pass
                 снятые.append(кто)
@@ -1306,6 +1365,10 @@ class MeetingPipeline:
         c = self.plugins.resolve_source(filename)
         if c is None:
             return {"status": "rejected", "reason": f"Формат файла «{filename}» не поддерживается."}
+        # P0-1 (30.11): `resolve_source` отдаёт ОБЩИЙ экземпляр коннектора; параллельный ASR (пул до
+        # MEETFLOW_ASR_PARALLEL) мутирует initial_prompt/duration_min — клонируем на вызов, чтобы две записи,
+        # распознаваемые одновременно, не гоняли поля друг у друга. Служебные поля (пути/кэш модели) копия сохраняет.
+        c = copy.copy(c)
         # Расшифровка сохраняется ДО голосов (06.11.2026). Раньше источник писался только после разделения по
         # голосам, и любая остановка на этом шаге начинала запись с нуля: 06.11 так потеряли 2,5 часа. Теперь по
         # отпечатку файла видно, что текст уже есть, — «Транс» второй раз не зовём, идём сразу в голоса.
@@ -1390,6 +1453,10 @@ class MeetingPipeline:
                                     text=doc.text, digest=doc.content_digest, created_at=now(), local_asr=1,
                                     file_digest=отпечаток, voice_state="ожидают голоса",
                                     meta=json.dumps(doc.meta, ensure_ascii=False))
+                # Сводка `.asr.json` (route/model/device/when) — СРАЗУ, до голосов (30.11.2026): падение или
+                # снятие разбора по голосам не должно лишать встречу подписи модели и устройства.
+                self._записать_asr_сводку(meeting_id, sid, doc)
+                self.s.update("sources", sid, meta=json.dumps(doc.meta, ensure_ascii=False))
             # Контрольная расшифровка той же записи (решение владелицы 17.11.2026): второй проход на локальном Whisper,
             # пока запись на диске. Шаг необязательный: нет Whisper — пропускается, сборка идёт по основной.
             if not сохранено:
@@ -1408,7 +1475,9 @@ class MeetingPipeline:
                     self._voice_step(project_id, meeting_id, path, doc, filename)
                 finally:
                     причина = str(doc.meta.get("voice_error") or "")
-                    self.s.update("sources", sid, meta=json.dumps(doc.meta, ensure_ascii=False),
+                    # Текст с именами говорящих — в ТОТ ЖЕ источник, созданный сразу после ASR (30.11.2026):
+                    # до правки строка источника оставалась без имён, хотя протокол их уже видел.
+                    self.s.update("sources", sid, text=doc.text, meta=json.dumps(doc.meta, ensure_ascii=False),
                                   voice_state=("сбой: " + причина[:300]) if причина else "готово")
         dup = self.s.q("SELECT id FROM sources WHERE meeting_id=? AND digest=? AND removed_at IS NULL",
                        (meeting_id, doc.content_digest)) if not sid else []
@@ -1804,6 +1873,26 @@ class MeetingPipeline:
                 # причин сразу после сторожа — иначе они уводили черновик в held_task (карточка без задачи).
                 if g.reasons:
                     g.reasons = [r for r in g.reasons if r not in ("question_not_assignment", "negation_in_quote")]
+                # 01.12.2026 (встреча 52, слово владелицы): страж отклонил исполнителя как адресата/объекта
+                # («переговорить с Фадеевой», «уточнить у Фадеевой») — пересборка обязана СНЯТЬ уже записанного
+                # ошибочного исполнителя, а не только не ставить нового. Прежде `дополнить_исполнителя` заполнял
+                # лишь пустого, и Фадеева оставалась в прежних задачах.
+                _pend = g.pending or {}
+                if _pend.get("reason") in ("addressee", "assignee_rejected") and _pend.get("name"):
+                    _откл = " ".join(str(_pend["name"]).lower().replace("ё", "е").split())
+                    for _i, (_tid, _q, _a, _s0) in enumerate(known):
+                        _aн = " ".join((_a or "").lower().replace("ё", "е").split())
+                        # Совпадение — по цитате ИЛИ по формулировке (модель при пересборке переписывает цитату
+                        # чуть иначе; проверено на встрече 52: три задачи не снялись из-за разницы цитат).
+                        _похоже = _q == g.quote or jaccard(set(stems(g.description)), _s0) >= 0.6
+                        if _похоже and _aн and (_aн == _откл or _aн.split()[0] == _откл.split()[0]):
+                            _t = self.s.get("tasks", _tid)
+                            if _t and _t.get("status") == "active" and (_t.get("assignee") or "").strip():
+                                self.s.update("tasks", _tid, assignee=None)
+                                self.reg._history(_tid, _t["status"], _t["status"], "meeting",
+                                                  f"исполнитель снят при пересборке: «{_a}» — адресат/объект, "
+                                                  "а не исполнитель")
+                            known[_i] = (_tid, _q, "", _s0)
                 who = g.assignee.label if g.assignee else ""
                 # След исполнителя (записка 06.11.2026): что вернула модель и какое правило сняло имя. Бесплатно, и
                 # без этого разбивка «почему исполнителя нет» делается только чтением записи по каждой задаче.
@@ -1816,6 +1905,11 @@ class MeetingPipeline:
                     if hit > 0:
                         hit_kept(hit)
                         дополнить_исполнителя(hit, who)
+                        # 01.12.2026: исполнителя сняли стражем — человек должен узнать об этом карточкой,
+                        # даже когда задача уже заведена (иначе правка «молча» меняет ответственного).
+                        _пр = (g.pending or {}).get("reason")
+                        if _пр in ("addressee", "assignee_rejected"):
+                            self._карточка_адресата(project_id, meeting_id, hit, d, g, reason=_пр)
                     repeats += 1
                     continue  # повторный прогон той же встречи: эта задача уже заведена
                 срок_след: dict = {}
@@ -2287,6 +2381,15 @@ class MeetingPipeline:
                             cands = [{"id": p.id, "name": p.label, "hints": [f"рядом: {x}" for x in pend["marks"]]}
                                      for p in pend["candidates"]]
                             title = f"Тот же или новый: {d.assignee} — {g.description[:100]}"
+                        elif pend["reason"] == "addressee":
+                            # 01.12.2026: названный — адресат/объект («с Фадеевой», «у Фадеевой»), а не исполнитель:
+                            # задача заведена без него, человек отвечает карточкой «кто исполнитель?».
+                            self._карточка_адресата(project_id, meeting_id, tid, d, g)
+                            continue
+                        elif pend["reason"] == "assignee_rejected" and not pend["candidates"]:
+                            # иной отказ стража без списка выбора (например, «фамилия не названа») — та же карточка
+                            self._карточка_адресата(project_id, meeting_id, tid, d, g, reason="assignee_rejected")
+                            continue
                         else:
                             all_t = self.reg.list(project_id, None)
                             hints = {h["name"]: h for h in team.candidate_hints(d.assignee or "", g.description,

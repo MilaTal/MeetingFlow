@@ -274,6 +274,35 @@ def карточки_сторож_старт(pipe) -> None:
     поток.start()
 
 
+_дети_сторож: list = [None, None]      # A-2 (30.11): поток и событие остановки
+
+
+def дети_сторож_старт(pipe) -> None:
+    """A-2 (30.11): раз в 5 минут снимать ЗАВИСШИХ spawn-детей (CPU-дельта > 0.5 ядра и возраст > 30 мин).
+    Активную сборку (`build_queue` running) не трогаем — это легитимный работник. Живой случай: утёкший spawn_main
+    жёг 1.9 ядра (20989 CPU-с), голодал CPU — тормозили обе системы; вотчдог не даёт сироте жить дольше получаса."""
+    import threading
+    from ..core import otdelnyy_process as дет
+    if _дети_сторож[0] is not None:
+        return
+    стоп = threading.Event()
+    _дети_сторож[1] = стоп
+
+    def обход():
+        while not стоп.is_set():
+            try:
+                активные = {int(r["pid"]) for r in pipe.s.q(
+                    "SELECT pid FROM build_queue WHERE status='running' AND pid IS NOT NULL")}
+                дет.вотчдог_детей(активные)
+            except Exception:  # noqa: BLE001 — вотчдог не роняет сервер
+                pass
+            стоп.wait(300)
+
+    поток = threading.Thread(target=обход, name="meetflow-children", daemon=True)
+    _дети_сторож[0] = поток
+    поток.start()
+
+
 def осиротевшие_при_старте(pipe) -> list[dict]:
     """Дети прошлых запусков (06.11.2026). `Stop-Process` по процессу сервера не убивает дочерний процесс spawn:
     он продолжает считать и отнимает процессор у следующего прохода. 06.11 таких нашлось три — с 26.10, с 13:31 и
@@ -413,6 +442,7 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
             golosa.подобрать_осиротевшие()   # 26.11.2026: шаг голосов, убитый перезапуском, возвращается в очередь
             backups.start()       # автокопия базы по расписанию
             карточки_сторож_старт(pipe)   # карточки исполнителя старше 7 дней — раз в час, как в ERP
+            дети_сторож_старт(pipe)       # A-2 (30.11): зависшие spawn-дети (CPU >0.5 ядра, >30 мин) — снять
             голоса_при_старте(pipe)       # нет папки моделей — строка в журнал и одна карточка, а не тишина
             осиротевшие_при_старте(pipe)
             # Общая «Команда» → «Команда» проектов (слово владелицы 07.11.2026): sync_all раньше не вызывался
@@ -433,6 +463,10 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
             _карточки_сторож[1].set()
             _карточки_сторож[0] = None
             _карточки_сторож[1] = None
+        if _дети_сторож[1] is not None:
+            _дети_сторож[1].set()
+            _дети_сторож[0] = None
+            _дети_сторож[1] = None
         intake.stop()
         golosa.stop()
         backups.stop()
@@ -555,6 +589,7 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
         # без ручного wmic и без времени в журнале обёртки
         return {"ok": True, "theme": theme.id, "busy": bool(что), "busy_что": что,
                 "голоса_ожидают": golosa.ожидают(), "голоса_состояние": golosa.состояние,
+                "очередь": _очередь_по_стадиям(intake),   # P0-4 (30.11): глубина по стадиям ASR/сборка
                 "started_at": _ЗАПУСК.isoformat(timespec="seconds")}
 
 
@@ -592,6 +627,28 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
             return {"что": "сборка протокола", "meeting_id": идёт[0]["meeting_id"],
                     "с": идёт[0]["started_at"]}
         return {}
+
+    def _очередь_по_стадиям(intake_service) -> dict:
+        """P0-4 (30.11): глубина очереди по стадиям — ASR (распознавание записей приёмника) и сборка протокола
+        (build_queue) — плюс «кто кого ждёт». Нужна для монитора и чтобы видеть перекос стадий на глаз."""
+        asr_ждут, asr_идёт = 0, False
+        for проект in store.q("SELECT project_id FROM settings WHERE key='watch_folder' AND value != 'null'"):
+            try:
+                st = intake_service.state(проект["project_id"])
+            except Exception:  # noqa: BLE001 — /health не должен падать из-за приёмника
+                continue
+            asr_ждут += int(st.get("files_waiting") or 0)
+            asr_идёт = asr_идёт or bool(st.get("scan_in_progress"))
+        гр = store.q("SELECT status, COUNT(*) AS n FROM build_queue WHERE status IN ('queued','running') GROUP BY status")
+        running = next((r["n"] for r in гр if r["status"] == "running"), 0)
+        queued = next((r["n"] for r in гр if r["status"] == "queued"), 0)
+        ждёт = ""
+        if queued and asr_идёт:
+            ждёт = "сборка ждёт распознавания"
+        elif running and queued:
+            ждёт = "сборки идут по одной (стадия сборки одна)"
+        return {"asr": {"идёт": asr_идёт, "ждут_распознавания": asr_ждут},
+                "сборка": {"running": running, "queued": queued}, "кто_кого_ждёт": ждёт}
 
     @app.get("/api/theme")
     def get_theme():

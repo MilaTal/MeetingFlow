@@ -55,6 +55,18 @@ STALL_STEP_SEC = int(os.environ.get("MEETFLOW_WATCH_STALL_STEP_SEC", "1800"))
 # поднимал). Файл принимается и сборка ставится в очередь сразу; итог подбирает _check_pending следующим проходом.
 # Хотите прежний grace — задайте MEETFLOW_WATCH_AUTORUN_WAIT_SEC (сек).
 AUTORUN_WAIT_SEC = float(os.environ.get("MEETFLOW_WATCH_AUTORUN_WAIT_SEC", "0"))
+
+
+def _ждать_сборку(q, rid: int) -> dict:
+    """P0-2 (30.11): при ЗАНЯТОЙ очереди проход НЕ ждёт сборку вовсе — файл уже ушёл в «обработано», сборка идёт
+    следом (`_check_pending` подберёт итог). Ждём только когда очередь свободна (сборка стартует сразу), и то не
+    дольше `AUTORUN_WAIT_SEC`. Это снимает блокировку обхода, даже если переменная задаёт grace."""
+    занята = False
+    try:
+        занята = bool(q.s.q("SELECT 1 FROM build_queue WHERE status='running' LIMIT 1"))
+    except Exception:  # noqa: BLE001 — проверка занятости не критична: при сбое ведём себя как при свободной
+        pass
+    return q.wait(rid, timeout=0 if занята else AUTORUN_WAIT_SEC)
 # Выгрузка ВКС рядом с записью прикрепляется к её встрече по дате И времени (записка 05.11.2026, п. 6): время в имени
 # файла против времени записи источника. Расхождение больше этого порога — своя встреча, чтобы две встречи одного дня
 # не слились в одну. Нет времени в именах — прикрепляется как прежде.
@@ -293,6 +305,84 @@ class IntakeService:
         from . import proekt_zapisi as pz
         другие = pz.папки_других(self.s, project_id)
         перенесены: dict[str, Path] = {}      # отпечаток → куда файл уехал в «обработано» при приёме
+
+        def _учесть(item, res, mid, проект_приёма, чей, moved, цель) -> None:
+            """P0-1 (30.11): учёт результата приёма (прежний inline-блок). Вызывается ПОСЛЕ пула, в потоке опроса —
+            fi/перенесены/result не гоняются между распознаваниями."""
+            st = res.get("status")
+            if st == "ok" and res.get("kind") == "transcript":
+                проект_приёма, как = self._по_содержанию(mid, цель, чей, item.path.name)
+                чей = {**чей, "how": как}
+                try:
+                    сведено = pz.свести_дубль_дня(self.s, mid)
+                except Exception as exc:  # noqa: BLE001 — сведение не должно ломать приём записи
+                    сведено = None
+                    self.pipe.cards.open(project_id, "technical", "Не удалось свести встречи одного дня",
+                                         {"detail": f"{type(exc).__name__}: {str(exc)[:300]}"}, mid)
+                if сведено and сведено != mid:
+                    result.setdefault("merged", []).append({"from": mid, "to": сведено})
+                    mid = сведено
+            if st == "ok":
+                result.setdefault("projects", []).append({"file": item.path.name, "project_id": проект_приёма,
+                                                          "how": чей["how"]})
+            if st in ("ok", "duplicate"):
+                fi.known.add(item.digest)
+                if st == "duplicate" and res.get("existing_meeting"):
+                    self.pipe.cards.open(project_id, "event",
+                                         f"Файл «{item.path.name}» уже обработан — встреча {res['existing_meeting']}",
+                                         {"existing_meeting": res["existing_meeting"],
+                                          "что_делать": "пересобрать протокол — кнопкой на этой встрече"},
+                                         int(res["existing_meeting"]))
+                moved = перенесены.get(item.digest)
+                голоса_ждут = False
+                if st == "ok" and res.get("source_id"):
+                    строка = self.s.get("sources", int(res["source_id"]))
+                    голоса_ждут = bool(строка and строка.get("voice_state") == СОСТОЯНИЕ_ЖДЁТ)
+                if item.digest in перенесены:
+                    if not голоса_ждут:
+                        self._убрать_копию(item.path)
+                elif item.path.exists():
+                    moved = fi.done(item.path)
+                    if голоса_ждут and moved:
+                        строка = self.s.get("sources", int(res["source_id"]))
+                        meta = json.loads((строка or {}).get("meta") or "{}")
+                        meta["media_path"] = str(moved)
+                        self.s.update("sources", int(res["source_id"]), meta=json.dumps(meta, ensure_ascii=False))
+                result["ingested" if st == "ok" else "duplicates"].append(item.path.name)
+                if st == "ok" and res.get("kind") == "transcript" and автозапуск_включён(self.s, проект_приёма):
+                    self._beat(project_id, "сборка протокола", item.path.name)
+                    q = getattr(self.pipe, "queue", None)
+                    if q:
+                        rid = q.enqueue(проект_приёма, mid, "автозапуск из папки-приёмника")
+                        rep = _ждать_сборку(q, rid)
+                        if rep.get("status") == "queued":
+                            self._pending[rid] = (project_id, mid, item.path.name, moved)
+                    else:
+                        rep = self.pipe.run(проект_приёма, mid).__dict__
+                    result.setdefault("autorun", []).append({"meeting_id": mid, "status": rep.get("status")})
+                    if rep.get("status") != "queued":
+                        self._after_build(project_id, mid, item.path.name, moved, rep)
+            elif st == "held":
+                self._вернуть_в_приёмник(fi.folder, перенесены.get(item.digest))
+                fi.known.discard(item.digest)
+                self._убрать_копию(item.path)
+                result["held"].append(item.path.name)
+            else:
+                self._вернуть_в_приёмник(fi.folder, перенесены.get(item.digest))
+                fi.known.discard(item.digest)
+                self._убрать_копию(item.path)
+                result["rejected"].append(item.path.name)
+                self.pipe.cards.open(project_id, "technical", f"Файл из папки не принят: {item.path.name}",
+                                     {"reason": res.get("reason", "")})
+
+        # P0-1 (30.11): ASR медиа-записей — параллельно (пул до MEETFLOW_ASR_PARALLEL; локальные точки под
+        # recognition_lease по одной, дальние/Транс параллельно). K=1 — прежнее последовательное поведение.
+        _K = max(1, int(os.environ.get("MEETFLOW_ASR_PARALLEL", "2")))
+        _пул = None
+        медиа_ждут: list = []
+        if _K > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            _пул = ThreadPoolExecutor(max_workers=_K, thread_name_prefix="mf-asr")
         for item in scan.ready:
             if pz.под_другим(item.path, другие):
                 continue                     # подпапка — приёмник другого проекта: её обходит тот проект
@@ -363,88 +453,30 @@ class IntakeService:
                 self.s.update("meetings", mid, project_how=чей["how"])
             проект_приёма = цель or общие
             self._beat(project_id, "распознавание записи" if is_media else "приём файла", item.path.name)
-            data = None if is_media else item.path.read_bytes()
             # Голоса фоном для всех записей (26.11.2026 №7): расшифровка и протокол — сразу, разделение по голосам
             # уходит в очередь «потом». Проход приёмника больше не ждёт диаризацию (~40–70 мин) и забирает остальные файлы.
             голоса_потом = is_media and голоса_фоном(self.s, проект_приёма)
+            if is_media and _пул is not None:
+                # P0-1 (30.11): ASR записи — В ПУЛ, проход не блокируется на её распознавании; учёт результата
+                # (_учесть) — после пула, в потоке опроса. Дальние точки параллельны, локальные под арендой.
+                _fut = _пул.submit(self.pipe.ingest, проект_приёма, mid, item.path.name, None,
+                                   path=item.path, голоса_потом=голоса_потом)
+                медиа_ждут.append((_fut, item, mid, проект_приёма, чей, перенесены.get(item.digest), цель))
+                continue
+            data = None if is_media else item.path.read_bytes()
             res = self.pipe.ingest(проект_приёма, mid, item.path.name, data, path=item.path if is_media else None,
                                    голоса_потом=голоса_потом)
-            st = res.get("status")
-            if st == "ok" and res.get("kind") == "transcript":
-                проект_приёма, как = self._по_содержанию(mid, цель, чей, item.path.name)
-                чей = {**чей, "how": как}
-                # Решение владелицы 03.11.2026: несколько записей одного дня по одной теме и с теми же участниками —
-                # один протокол. Сводим до автозапуска сборки, чтобы не собрать два протокола.
+            _учесть(item, res, mid, проект_приёма, чей, перенесены.get(item.digest), цель)
+        # P0-1: собрать результаты параллельного ASR (учёт последовательно — fi/перенесены/result не гоняются)
+        if медиа_ждут:
+            for _fut, _it, _mid2, _пр2, _чей2, _mov2, _цель2 in медиа_ждут:
                 try:
-                    сведено = pz.свести_дубль_дня(self.s, mid)
-                except Exception as exc:  # noqa: BLE001 — сведение не должно ломать приём записи
-                    сведено = None
-                    self.pipe.cards.open(project_id, "technical", "Не удалось свести встречи одного дня",
-                                         {"detail": f"{type(exc).__name__}: {str(exc)[:300]}"}, mid)
-                if сведено and сведено != mid:
-                    result.setdefault("merged", []).append({"from": mid, "to": сведено})
-                    mid = сведено
-            if st == "ok":
-                result.setdefault("projects", []).append({"file": item.path.name, "project_id": проект_приёма,
-                                                          "how": чей["how"]})
-            if st in ("ok", "duplicate"):
-                fi.known.add(item.digest)
-                if st == "duplicate" and res.get("existing_meeting"):
-                    # тот же файл уже принят в другой встрече (16.11.2026) — говорим, а не молчим
-                    self.pipe.cards.open(project_id, "event",
-                                         f"Файл «{item.path.name}» уже обработан — встреча {res['existing_meeting']}",
-                                         {"existing_meeting": res["existing_meeting"],
-                                          "что_делать": "пересобрать протокол — кнопкой на этой встрече"},
-                                         int(res["existing_meeting"]))
-                moved = перенесены.get(item.digest)
-                # Голоса фоном (26.11.2026 №7): запись нужна второму этапу — рабочую копию НЕ убираем, её удалит
-                # очередь голосов после удачного разбора. Признак — источник «ждут голоса (потом)» (ставит ingest).
-                голоса_ждут = False
-                if st == "ok" and res.get("source_id"):
-                    строка = self.s.get("sources", int(res["source_id"]))
-                    голоса_ждут = bool(строка and строка.get("voice_state") == СОСТОЯНИЕ_ЖДЁТ)
-                if item.digest in перенесены:
-                    if not голоса_ждут:
-                        self._убрать_копию(item.path)      # исходник уже в «обработано» при приёме
-                elif item.path.exists():  # запись мог уже удалить конвейер после распознавания
-                    moved = fi.done(item.path)
-                    if голоса_ждут and moved:
-                        # рабочей копии не было (сбой копирования): звук уехал в «обработано» — правим путь в
-                        # источнике, иначе очередь голосов скажет «записи нет на диске»
-                        строка = self.s.get("sources", int(res["source_id"]))
-                        meta = json.loads((строка or {}).get("meta") or "{}")
-                        meta["media_path"] = str(moved)
-                        self.s.update("sources", int(res["source_id"]), meta=json.dumps(meta, ensure_ascii=False))
-                result["ingested" if st == "ok" else "duplicates"].append(item.path.name)
-                # запись, проект которой не определён, собирается сразу в проекте папки (решение владелицы 28.10.2026);
-                # карточка выбора проекта остаётся, выбор переносит встречу и пересобирает (`собрать_после_выбора`)
-                if st == "ok" and res.get("kind") == "transcript" and автозапуск_включён(self.s, проект_приёма):
-                    self._beat(project_id, "сборка протокола", item.path.name)
-                    q = getattr(self.pipe, "queue", None)       # через очередь сборок (стенд 41)
-                    if q:
-                        rid = q.enqueue(проект_приёма, mid, "автозапуск из папки-приёмника")
-                        rep = q.wait(rid, timeout=AUTORUN_WAIT_SEC)
-                        if rep.get("status") == "queued":       # не дождались — сборка идёт сама, итог подберём потом
-                            self._pending[rid] = (project_id, mid, item.path.name, moved)
-                    else:
-                        rep = self.pipe.run(проект_приёма, mid).__dict__
-                    result.setdefault("autorun", []).append({"meeting_id": mid, "status": rep.get("status")})
-                    if rep.get("status") != "queued":
-                        self._after_build(project_id, mid, item.path.name, moved, rep)
-            elif st == "held":
-                # Запись не обработана — возвращаем исходник в приёмник, чтобы повторный проход её нашёл
-                self._вернуть_в_приёмник(fi.folder, перенесены.get(item.digest))
-                fi.known.discard(item.digest)
-                self._убрать_копию(item.path)
-                result["held"].append(item.path.name)          # ждёт на месте
-            else:
-                # Файл не принят — он тоже возвращается в приёмник: владелица видит его и может убрать (18.11.2026)
-                self._вернуть_в_приёмник(fi.folder, перенесены.get(item.digest))
-                fi.known.discard(item.digest)
-                self._убрать_копию(item.path)
-                result["rejected"].append(item.path.name)
-                self.pipe.cards.open(project_id, "technical", f"Файл из папки не принят: {item.path.name}",
-                                     {"reason": res.get("reason", "")})
+                    _res2 = _fut.result()
+                except Exception as exc:  # noqa: BLE001 — сбой ASR одной записи не роняет проход; запись ждёт
+                    _res2 = {"status": "held", "reason": f"сбой распознавания: {type(exc).__name__}: {exc}"}
+                _учесть(_it, _res2, _mid2, _пр2, _чей2, _mov2, _цель2)
+        if _пул is not None:
+            _пул.shutdown(wait=False)
         result["status"] = "ok"
         self.s.set_setting("watch_last_scan", result, project_id)
         if any(result[k] for k in ("ingested", "held", "rejected", "duplicates", "no_date")):
@@ -670,7 +702,7 @@ class IntakeService:
             self._beat(project_id, "сборка протокола", item.path.name)
             if q:
                 rid = q.enqueue(project_id, mid, "автозапуск из папки-приёмника")
-                if q.wait(rid, timeout=AUTORUN_WAIT_SEC).get("status") == "queued":
+                if _ждать_сборку(q, rid).get("status") == "queued":
                     self._pending[rid] = (project_id, mid, item.path.name, None)
             else:
                 self.pipe.run(project_id, mid)

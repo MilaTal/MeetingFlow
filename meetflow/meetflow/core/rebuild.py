@@ -219,7 +219,11 @@ def drop_missing(store, reg, meeting_id: int | None, meeting_date: str | None, k
             поля = {"source_quote": замена.get("source_quote") or ""}
             if not edits:
                 поля["description"] = замена["description"]
-            if not (полная.get("assignee") or "").strip() and замена.get("assignee"):
+                # 01.12.2026 (реверс-аудит, T3): если задачу не правил человек, исполнитель берётся у новой
+                # сборки — даже если прежний непустой: он мог быть отклонён стражем («с Фадеевой»). Раньше
+                # правило «заданного не меняем» закрепляло ошибочного исполнителя навсегда.
+                поля["assignee"] = замена.get("assignee")
+            elif not (полная.get("assignee") or "").strip() and замена.get("assignee"):
                 поля["assignee"] = замена["assignee"]
             if not полная.get("due_date") and замена.get("due_date"):
                 поля["due_date"], поля["due_kind"] = замена["due_date"], замена.get("due_kind")

@@ -21,6 +21,8 @@ import ctypes
 import json
 import os
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 
 ПЕРЕМЕННАЯ = "MEETFLOW_HEAVY_IN_PROCESS"
@@ -130,6 +132,64 @@ def убрать_сирот() -> None:
         ФАЙЛ_ДЕТЕЙ.write_text(json.dumps(живые), encoding="utf-8")
     except OSError:
         pass
+
+
+def _время_процесса(pid: int) -> float | None:
+    """Суммарное (kernel+user) время процесса в секундах — для замера CPU-дельты (A-2, 30.11)."""
+    if os.name != "nt" or not pid:
+        return None
+    h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    from ctypes import wintypes
+    c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+    ок = ctypes.windll.kernel32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u))
+    ctypes.windll.kernel32.CloseHandle(h)
+    if not ок:
+        return None
+    to_s = lambda x: ((x.dwHighDateTime << 32) | x.dwLowDateTime) / 10_000_000
+    return to_s(k) + to_s(u)
+
+
+def вотчдог_детей(активные: set[int] | None = None, *, min_возраст_с: float = 1800,
+                  порог_ядра: float = 0.5, окно_с: float = 5.0, пауза=None) -> list[dict]:
+    """A-2 (30.11): зависшие spawn-дети — CPU-дельта > `порог_ядра` (ядра) и возраст > `min_возраст_с` — в журнал и
+    безопасное снятие. Активную сборку (`pid` из `build_queue` running передаётся в `активные`) НЕ трогаем: это
+    легитимный работник. Возвращает список снятых (для журнала/теста). На не-Windows — только обнаружение/лог."""
+    активные = set(активные or ())
+    try:
+        записи = json.loads(ФАЙЛ_ДЕТЕЙ.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    снятые: list[dict] = []
+    сейчас = time.time()
+    for з in записи if isinstance(записи, list) else []:
+        pid = int(з.get("pid") or 0)
+        if not pid or not _жив(pid) or pid in активные:
+            continue
+        создан = з.get("created")
+        возраст = (сейчас - float(создан)) if создан else None
+        if возраст is not None and возраст < min_возраст_с:
+            continue
+        t1 = _время_процесса(pid)
+        if t1 is None:
+            continue
+        (пауза or time.sleep)(окно_с)
+        t2 = _время_процесса(pid)
+        if t2 is None:
+            continue
+        дельта = (t2 - t1) / окно_с
+        if дельта > порог_ядра:
+            _снять(pid)
+            снятые.append({"pid": pid, "возраст_с": round(возраст) if возраст else None,
+                           "cpu_ядра": round(дельта, 2)})
+            try:
+                with open(ФАЙЛ_ДЕТЕЙ.with_name("children_watchdog.log"), "a", encoding="utf-8") as lf:
+                    lf.write(f"{datetime.now().isoformat(timespec='seconds')} снят зависший ребёнок pid={pid} "
+                             f"cpu={дельта:.2f}ядра возраст={round(возраст) if возраст else '?'}с\n")
+            except OSError:
+                pass
+    return снятые
 
 
 

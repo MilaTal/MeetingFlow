@@ -46,6 +46,74 @@ def _fmt(sec: float) -> str:
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
+ПРЕДЕЛ_КУСКА_С = float(os.environ.get("MEETFLOW_ASR_CHUNK_SEC", "600"))   # лимит локальной whisper — режем ≤ него
+
+
+def _это_предел_длительности(exc: Exception) -> bool:
+    """P0-3 (30.11): похоже ли сообщение на «запись длиннее лимита точки» (сервис отвечает 400 «duration … > 600s»)."""
+    t = str(exc).lower()
+    return any(m in t for m in ("duration", "длительн", "> 600", "600s", "max_sec", "слишком длин", "too long"))
+
+
+def _удалить_куски(части) -> None:
+    """Удаляет только ВРЕМЕННЫЕ куски (папка `mf-asr-части-*`); исходную запись не трогает никогда."""
+    import shutil
+    папки = set()
+    for путь, _ in части:
+        p = Path(путь)
+        if "mf-asr-части-" not in str(p):
+            continue                     # исходник или чужой путь — не наш кусок, не удаляем
+        try:
+            p.unlink()
+            папки.add(p.parent)
+        except OSError:
+            pass
+    for п in папки:
+        try:
+            shutil.rmtree(п)
+        except OSError:
+            pass
+
+
+def _нарезать(path: Path, кусок_с: float = ПРЕДЕЛ_КУСКА_С):
+    """P0-3 (30.11): нарезать запись на куски ≤`кусок_с` через imageio-ffmpeg во временную папку. Возвращает
+    [(путь_куска, смещение_с)]. Исходник НЕ меняется. ValueError — нарезка невозможна (нет ffmpeg/длительности)."""
+    import re
+    import subprocess
+    import tempfile
+    try:
+        import imageio_ffmpeg
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"ffmpeg недоступен: {type(e).__name__}") from e
+    try:
+        проба = subprocess.run([ff, "-hide_banner", "-i", str(path), "-f", "null", "-"],
+                               capture_output=True, timeout=600)
+    except subprocess.TimeoutExpired as e:
+        raise ValueError("ffmpeg не ответил при определении длительности") from e
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", (проба.stderr or b"").decode("utf-8", "replace"))
+    if not m:
+        raise ValueError("длительность записи не определена")
+    всего = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    if всего <= кусок_с:
+        return [(path, 0.0)]           # нарезка не нужна (уложилась в лимит)
+    папка = Path(tempfile.mkdtemp(prefix="mf-asr-части-"))
+    части, старт, i = [], 0.0, 0
+    try:
+        while старт < всего:
+            часть = папка / f"часть{i:03d}{path.suffix}"
+            subprocess.run([ff, "-hide_banner", "-y", "-ss", f"{старт:.3f}", "-t", f"{кусок_с:.3f}",
+                            "-i", str(path), "-c", "copy", str(часть)],
+                           capture_output=True, timeout=600, check=True)
+            части.append((часть, старт))
+            старт += кусок_с
+            i += 1
+    except Exception as e:  # noqa: BLE001
+        _удалить_куски(части)
+        raise ValueError(f"нарезка не удалась: {type(e).__name__}: {e}") from e
+    return части
+
+
 class WhisperLocalASR(ASRConnector):
     name = "whisper_local"
 
@@ -222,12 +290,31 @@ class WhisperLocalASR(ASRConnector):
         prompt_sent = False
         duration = 0.0
 
-        def _попробовать(name: str, ep: dict):
+        def _попробовать(name: str, ep: dict, путь: Path | None = None):
+            путь = путь or path
             if ep["kind"] == "python":
-                return self._run_code(ep["callable"], path, ep.get("path", ""))
+                return self._run_code(ep["callable"], путь, ep.get("path", ""))
             if ep["kind"] == "asr-service":
-                return self._run_service_shared(name, ep, path)
-            return self._run(self._load_point(ep.get("model"), ep.get("device", "auto")), path)
+                return self._run_service_shared(name, ep, путь)
+            return self._run(self._load_point(ep.get("model"), ep.get("device", "auto")), путь)
+
+        def _по_частям(name: str, ep: dict):
+            """P0-3 (30.11): длинную запись — нарезать ≤ПРЕДЕЛ_КУСКА_С и распознать по частям, склеить с таймкодами
+            (сдвиг по смещению куска). Куски во временной папке, исходник не меняется. ValueError — нарезка невозможна."""
+            части = _нарезать(path, ПРЕДЕЛ_КУСКА_С)
+            texts_all, times_all = [], []
+            всего = 0.0
+            try:
+                for часть, сдвиг in части:
+                    _л, dur, meta = _попробовать(name, ep, часть)
+                    всего += float(dur or 0)
+                    for txt, tm in zip(meta.get("segment_lines") or [], meta.get("segment_times") or []):
+                        texts_all.append(txt)
+                        times_all.append([round(float(tm[0]) + сдвиг, 2), round(float(tm[1]) + сдвиг, 2)])
+            finally:
+                _удалить_куски(части)
+            lines = [f"[{_fmt(t[0])}] {txt}" for t, txt in zip(times_all, texts_all)]
+            return lines, всего, {"segment_lines": texts_all, "segment_times": times_all, "частей": len(части)}
 
         # 12.11.2026 (слово владелицы, встреча 11.11): «Транс» — удалённый сервис, он не занимает процессор этой
         # машины, поэтому его пробуем ДО общей аренды. Иначе запись стояла в очереди за локальным распознаванием
@@ -261,6 +348,19 @@ class WhisperLocalASR(ASRConnector):
                     except Exception as e:  # noqa: BLE001 — сбой точки ведёт на следующую
                         llm_routes.mark_down(name, cooldown, str(e))
                         errors.append(f"{name}: {str(e)[:150]}")
+                        if _это_предел_длительности(e):
+                            # P0-3 (30.11): запись длиннее лимита локальной точки (сервис 400 «>600s»), дальние
+                            # недоступны — режем ≤ПРЕДЕЛ_КУСКА_С, распознаём по частям и склеиваем с таймкодами.
+                            try:
+                                lines, duration, segment_meta = _по_частям(name, ep)
+                            except ValueError as ne:
+                                raise ConnectorError(
+                                    f"held_recording: нет точки для длинных записей — нарезка невозможна "
+                                    f"({ne}); запись ждёт") from ne
+                            llm_routes.mark_up(name)
+                            self.last_route = name
+                            prompt_sent = bool(self.initial_prompt) and ep["kind"] != "python"
+                            break
                         continue
                     llm_routes.mark_up(name)
                     self.last_route = name
