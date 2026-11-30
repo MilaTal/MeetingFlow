@@ -13,6 +13,7 @@ from datetime import date
 
 from meetflow.connectors.llm_mock import MockLLM
 
+П = chr(10)
 ТЕКСТ = ("[00:01:00] Попков Сергей: Переговорить с Фадеевой насчёт поставки до конца недели.\n"
          "[00:02:00] Попков Сергей: Уточнить у Петровой сроки поставки профиля до 10.12.\n"
          "[00:03:00] Попков Сергей: Игнатов Иван, подготовьте сводку по складу до 11.12.\n")
@@ -141,3 +142,62 @@ def test_объект_в_формулировке_сильнее_окна(store,
     задачи = store.q("SELECT assignee FROM tasks WHERE source_meeting_id=? AND status='active'", (mid,))
     assert all("попков" not in (r["assignee"] or "").lower() for r in задачи), \
         f"«с Попковым» снова исполнитель: {[r['assignee'] for r in задачи]}"
+
+
+def test_t2_ворота_снимают_объект():
+    """Т2 реверс-аудита: ворота снимают исполнителя-объект («у Фадеева есть особенно»)."""
+    from meetflow.core.gates import GateConfig, TaskGate
+    from meetflow.core.people import Team
+    from meetflow.core.types import Person, SourceDoc, SourceKind, TaskDraft
+
+    запись = (f"[00:09:55] Говорящий 1: Причем у Фадеева есть особенно.{П}"
+              f"[00:02:12] Говорящий 2: Поэтому первый вопрос к Фадеевой и Копчеляной.")
+    команда = [Person(ФАДЕЕВА), Person("Попков Евгений Сергеевич")]
+    src = SourceDoc("t", SourceKind.TRANSCRIPT, запись)
+    g = TaskGate(Team(команда), cfg=GateConfig(require_assignee=False)).check(
+        TaskDraft("Переговорить с Фадеевой и выяснить три вещи", ФАДЕЕВА,
+                  quote="[00:09:55] Причем у Фадеева есть особенно.", line_no=0), src)
+    assert g.accepted is True
+    assert g.assignee is None, (g.assignee, g.pending)
+    assert g.pending and g.pending.get("reason") in ("addressee", "assignee_rejected")
+
+
+def test_t3_пересборка_исправляет_исполнителя_по_новой_сборке(store, project, make_pipe):
+    """Т3: прежняя задача с Фадеевой пересборкой получает Попкова (не «заданного не меняем»)."""
+    store.insert("people", project_id=project, full_name=ФАДЕЕВА)
+    store.insert("people", project_id=project, full_name="Попков Евгений Сергеевич")
+    mid = _встреча(store, project)
+    цитата = "Попков Евгений Сергеевич, переговорите с Фадеевой насчёт поставки до конца недели."
+    текст = f"[00:01:00] Говорящий 1: {цитата}{П}"
+    p = make_pipe(gen=Задачи([
+        {"description": "Переговорить с Фадеевой насчёт поставки до конца недели",
+         "assignee": "Попков Евгений Сергеевич", "quote": цитата},
+    ]))
+    p.ingest(project, mid, "t 01.12.2026.txt", текст.encode())
+    старый = store.insert("tasks", project_id=project,
+                          description="Переговорить с Фадеевой насчёт поставки до конца недели",
+                          assignee=ФАДЕЕВА, status="active", source_meeting_id=mid,
+                          source_quote=f"[00:01:00] Говорящий 1: {цитата}", date_set="2026-12-01")
+    p.run(project, mid)
+    t = store.get("tasks", старый)
+    assert (t["assignee"] or "") == "Попков Евгений Сергеевич", t["assignee"]
+    assert t["status"] == "active"
+
+
+def test_t4_дубли_с_разными_исполнителями_карточкой(store, project, make_pipe):
+    """Т4: политика не меняется — обе задачи живы, но пара уходит карточкой duplicate_assignees."""
+    store.insert("people", project_id=project, full_name=ФАДЕЕВА)
+    store.insert("people", project_id=project, full_name="Попков Евгений Сергеевич")
+    mid = _встреча(store, project)
+    for кто in (ФАДЕЕВА, "Попков Евгений Сергеевич"):
+        store.insert("tasks", project_id=project,
+                     description="Обсудить с Попковым вопросы по стройке", assignee=кто,
+                     status="active", source_meeting_id=mid, date_set="2026-12-01")
+    p = make_pipe()
+    снято = p._свести_дубли(mid)
+    assert снято == [], "разные исполнители — не сливаем"
+    живые = store.q("SELECT id FROM tasks WHERE source_meeting_id=? AND status='active'", (mid,))
+    assert len(живые) == 2
+    карточки = store.q("SELECT kind FROM cards WHERE meeting_id=? AND kind='duplicate_assignees'", (mid,))
+    assert len(карточки) == 1, "пара с разными исполнителями — карточкой, не молча"
+
