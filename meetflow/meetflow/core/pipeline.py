@@ -988,6 +988,27 @@ class MeetingPipeline:
                 снято.append(r["id"])
         return снято
 
+    def _записать_asr_сводку(self, meeting_id: int, source_id: int, doc) -> None:
+        """Сводка распознавания рядом с расшифровкой — `.asr.json` (30.11.2026, зеркало ПЛ/ERP).
+
+        Пишется СРАЗУ после распознавания, ДО разбора по голосам: падение/снятие голосов не лишает встречу
+        подписи модели и устройства. Кладём в постоянную папку данных, а не рядом с записью: запись после
+        успешного прохода удаляется. Путь запоминаем в meta источника — выгрузка «Итоги распознавания»
+        читает сводку, если в meta полей не хватает."""
+        try:
+            папка = Path(self.journal.path).parent / "asr_sidecars"
+            папка.mkdir(parents=True, exist_ok=True)
+            путь = папка / f"встреча-{meeting_id}-источник-{source_id}.json"
+            meta = doc.meta or {}
+            путь.write_text(json.dumps({
+                "route": meta.get("route"), "model": meta.get("model"), "device": meta.get("device"),
+                "when": datetime.now().strftime("%d.%m.%Y %H:%M"),
+                "media_seconds": meta.get("media_seconds"), "elapsed_seconds": meta.get("elapsed_seconds"),
+            }, ensure_ascii=False), encoding="utf-8")
+            doc.meta["asr_sidecar"] = str(путь)
+        except Exception:  # noqa: BLE001 — сводка не важнее самой расшифровки
+            logger.warning("Сводка распознавания не записана (встреча id=%s, источник %s)", meeting_id, source_id)
+
     def _снять_не_людей(self, project_id: int, meeting_id: int, team, текст_записи: str = "") -> list[str]:
         """Снять исполнителей, которые не человек «Команды» и не известный отдел.
 
@@ -1395,6 +1416,10 @@ class MeetingPipeline:
                                     text=doc.text, digest=doc.content_digest, created_at=now(), local_asr=1,
                                     file_digest=отпечаток, voice_state="ожидают голоса",
                                     meta=json.dumps(doc.meta, ensure_ascii=False))
+                # Сводка `.asr.json` (route/model/device/when) — СРАЗУ, до голосов (30.11.2026): падение или
+                # снятие разбора по голосам не должно лишать встречу подписи модели и устройства.
+                self._записать_asr_сводку(meeting_id, sid, doc)
+                self.s.update("sources", sid, meta=json.dumps(doc.meta, ensure_ascii=False))
             # Контрольная расшифровка той же записи (решение владелицы 17.11.2026): второй проход на локальном Whisper,
             # пока запись на диске. Шаг необязательный: нет Whisper — пропускается, сборка идёт по основной.
             if not сохранено:
@@ -1413,7 +1438,9 @@ class MeetingPipeline:
                     self._voice_step(project_id, meeting_id, path, doc, filename)
                 finally:
                     причина = str(doc.meta.get("voice_error") or "")
-                    self.s.update("sources", sid, meta=json.dumps(doc.meta, ensure_ascii=False),
+                    # Текст с именами говорящих — в ТОТ ЖЕ источник, созданный сразу после ASR (30.11.2026):
+                    # до правки строка источника оставалась без имён, хотя протокол их уже видел.
+                    self.s.update("sources", sid, text=doc.text, meta=json.dumps(doc.meta, ensure_ascii=False),
                                   voice_state=("сбой: " + причина[:300]) if причина else "готово")
         dup = self.s.q("SELECT id FROM sources WHERE meeting_id=? AND digest=? AND removed_at IS NULL",
                        (meeting_id, doc.content_digest)) if not sid else []
