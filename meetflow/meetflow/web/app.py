@@ -589,6 +589,7 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
         # без ручного wmic и без времени в журнале обёртки
         return {"ok": True, "theme": theme.id, "busy": bool(что), "busy_что": что,
                 "голоса_ожидают": golosa.ожидают(), "голоса_состояние": golosa.состояние,
+                "очередь": _очередь_по_стадиям(intake),   # P0-4 (30.11): глубина по стадиям ASR/сборка
                 "started_at": _ЗАПУСК.isoformat(timespec="seconds")}
 
 
@@ -626,6 +627,28 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
             return {"что": "сборка протокола", "meeting_id": идёт[0]["meeting_id"],
                     "с": идёт[0]["started_at"]}
         return {}
+
+    def _очередь_по_стадиям(intake_service) -> dict:
+        """P0-4 (30.11): глубина очереди по стадиям — ASR (распознавание записей приёмника) и сборка протокола
+        (build_queue) — плюс «кто кого ждёт». Нужна для монитора и чтобы видеть перекос стадий на глаз."""
+        asr_ждут, asr_идёт = 0, False
+        for проект in store.q("SELECT project_id FROM settings WHERE key='watch_folder' AND value != 'null'"):
+            try:
+                st = intake_service.state(проект["project_id"])
+            except Exception:  # noqa: BLE001 — /health не должен падать из-за приёмника
+                continue
+            asr_ждут += int(st.get("files_waiting") or 0)
+            asr_идёт = asr_идёт or bool(st.get("scan_in_progress"))
+        гр = store.q("SELECT status, COUNT(*) AS n FROM build_queue WHERE status IN ('queued','running') GROUP BY status")
+        running = next((r["n"] for r in гр if r["status"] == "running"), 0)
+        queued = next((r["n"] for r in гр if r["status"] == "queued"), 0)
+        ждёт = ""
+        if queued and asr_идёт:
+            ждёт = "сборка ждёт распознавания"
+        elif running and queued:
+            ждёт = "сборки идут по одной (стадия сборки одна)"
+        return {"asr": {"идёт": asr_идёт, "ждут_распознавания": asr_ждут},
+                "сборка": {"running": running, "queued": queued}, "кто_кого_ждёт": ждёт}
 
     @app.get("/api/theme")
     def get_theme():

@@ -55,6 +55,18 @@ STALL_STEP_SEC = int(os.environ.get("MEETFLOW_WATCH_STALL_STEP_SEC", "1800"))
 # поднимал). Файл принимается и сборка ставится в очередь сразу; итог подбирает _check_pending следующим проходом.
 # Хотите прежний grace — задайте MEETFLOW_WATCH_AUTORUN_WAIT_SEC (сек).
 AUTORUN_WAIT_SEC = float(os.environ.get("MEETFLOW_WATCH_AUTORUN_WAIT_SEC", "0"))
+
+
+def _ждать_сборку(q, rid: int) -> dict:
+    """P0-2 (30.11): при ЗАНЯТОЙ очереди проход НЕ ждёт сборку вовсе — файл уже ушёл в «обработано», сборка идёт
+    следом (`_check_pending` подберёт итог). Ждём только когда очередь свободна (сборка стартует сразу), и то не
+    дольше `AUTORUN_WAIT_SEC`. Это снимает блокировку обхода, даже если переменная задаёт grace."""
+    занята = False
+    try:
+        занята = bool(q.s.q("SELECT 1 FROM build_queue WHERE status='running' LIMIT 1"))
+    except Exception:  # noqa: BLE001 — проверка занятости не критична: при сбое ведём себя как при свободной
+        pass
+    return q.wait(rid, timeout=0 if занята else AUTORUN_WAIT_SEC)
 # Выгрузка ВКС рядом с записью прикрепляется к её встрече по дате И времени (записка 05.11.2026, п. 6): время в имени
 # файла против времени записи источника. Расхождение больше этого порога — своя встреча, чтобы две встречи одного дня
 # не слились в одну. Нет времени в именах — прикрепляется как прежде.
@@ -423,7 +435,7 @@ class IntakeService:
                     q = getattr(self.pipe, "queue", None)       # через очередь сборок (стенд 41)
                     if q:
                         rid = q.enqueue(проект_приёма, mid, "автозапуск из папки-приёмника")
-                        rep = q.wait(rid, timeout=AUTORUN_WAIT_SEC)
+                        rep = _ждать_сборку(q, rid)
                         if rep.get("status") == "queued":       # не дождались — сборка идёт сама, итог подберём потом
                             self._pending[rid] = (project_id, mid, item.path.name, moved)
                     else:
@@ -670,7 +682,7 @@ class IntakeService:
             self._beat(project_id, "сборка протокола", item.path.name)
             if q:
                 rid = q.enqueue(project_id, mid, "автозапуск из папки-приёмника")
-                if q.wait(rid, timeout=AUTORUN_WAIT_SEC).get("status") == "queued":
+                if _ждать_сборку(q, rid).get("status") == "queued":
                     self._pending[rid] = (project_id, mid, item.path.name, None)
             else:
                 self.pipe.run(project_id, mid)
