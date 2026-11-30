@@ -94,3 +94,50 @@ def test_пересборка_снимает_отклонённого_страж
     assert not (та[0]["assignee"] or "").strip(), "пересборка обязана снять ошибочного исполнителя"
     assert та[0]["id"] == старый, "та же строка задачи, номер прежний"
     assert any(к.get("reason") == "addressee" for к in _карточки(store, mid))
+
+
+def test_иванов_сказал_не_исполнитель(store, project, make_pipe):
+    """«Иванов сказал» — упомянутый/говорящий, а не тот, кому поручено (реверс-тест координатора)."""
+    текст = ("[00:02:00] Петрова Анастасия: Иванов сказал, что подготовит отчёт по складу до 10.12.\n"
+             "[00:03:00] Петрова Анастасия: Игнатов Иван, проверьте отчёт по браку.\n")
+    p = make_pipe(gen=Задачи([
+        {"description": "Подготовить отчёт по складу до 10.12", "assignee": "Иванов Иван Иванович",
+         "quote": "Иванов сказал, что подготовит отчёт по складу до 10.12."},
+    ]))
+    mid = _встреча(store, project)
+    p.ingest(project, mid, "t 01.12.2026.txt", текст.encode())
+    p.run(project, mid)
+    задачи = store.q("SELECT * FROM tasks WHERE source_meeting_id=?", (mid,))
+    assert задачи, "поручение должно остаться задачей"
+    assert all("иванов" not in (t["assignee"] or "").lower() for t in задачи), "«Иванов сказал» — не исполнитель"
+
+
+def test_самоназначение_я_спрошу_остаётся_говорящим(store, project, make_pipe):
+    """«я спрошу» в подписанной реплике — исполнитель говорящий, а не Фадеева (реверс-тест координатора)."""
+    текст = "[00:04:00] Игнатов Иван: Хорошо, я спрошу у Фадеевой про сроки поставки.\n"
+    p = make_pipe(gen=Задачи([
+        {"description": "Спросить у Фадеевой про сроки поставки", "assignee": "",
+         "quote": "Хорошо, я спрошу у Фадеевой про сроки поставки."},
+    ]))
+    mid = _встреча(store, project)
+    p.ingest(project, mid, "t 01.12.2026.txt", текст.encode())
+    p.run(project, mid)
+    строки = store.q("SELECT assignee FROM tasks WHERE source_meeting_id=? AND status='active'", (mid,))
+    assert any((r["assignee"] or "") == "Игнатов Иван" for r in строки), \
+        f"самоназначение потеряно: {[r['assignee'] for r in строки]}"
+
+
+def test_объект_в_формулировке_сильнее_окна(store, project, make_pipe):
+    """Цитаты нет, но в формулировке «Обсудить с Попковым» — Попков не исполнитель (задача 806 встречи 52)."""
+    store.insert("people", project_id=project, full_name="Попков Евгений Сергеевич")
+    текст = "[00:01:00] Минеев Анатолий Юрьевич: Надо обсудить вопросы по стройке.\n"
+    p = make_pipe(gen=Задачи([
+        {"description": "Обсудить с Попковым вопросы по стройке", "assignee": "Попков Евгений Сергеевич",
+         "quote": ""},
+    ]))
+    mid = _встреча(store, project)
+    p.ingest(project, mid, "t 01.12.2026.txt", текст.encode())
+    p.run(project, mid)
+    задачи = store.q("SELECT assignee FROM tasks WHERE source_meeting_id=? AND status='active'", (mid,))
+    assert all("попков" not in (r["assignee"] or "").lower() for r in задачи), \
+        f"«с Попковым» снова исполнитель: {[r['assignee'] for r in задачи]}"

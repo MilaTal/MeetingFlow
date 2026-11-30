@@ -953,15 +953,16 @@ class MeetingPipeline:
         return out
 
     # ---------------------------------------------------------------- приём
-    def _карточка_адресата(self, project_id: int, meeting_id: int, task_id: int, d, g) -> None:
-        """Карточка «кто исполнитель?»: названный — адресат/объект («переговорить с Фадеевой», «уточнить у Фадеевой»).
+    def _карточка_адресата(self, project_id: int, meeting_id: int, task_id: int, d, g,
+                           reason: str = "addressee") -> None:
+        """Карточка «кто исполнитель?»: страж отклонил названного (адресат/объект или иная причина без выбора).
 
         01.12.2026, слово владелицы (встреча 52): Фадеева была в задачах ответственной только потому, что звучала
         адресатом. Задача остаётся без исполнителя; человек отвечает карточкой, выбор ставит исполнителя в неё же."""
         self.cards.open(project_id, "assign_person",
                         f"Кто исполнитель: {d.assignee} — {g.description[:100]}",
                         {"task_id": task_id, "description": g.description, "quote": g.quote,
-                         "mention": d.assignee, "reason": "addressee", "marks": [], "candidates": []},
+                         "mention": d.assignee, "reason": reason, "marks": [], "candidates": []},
                         meeting_id)
         g.pending = None
 
@@ -1868,7 +1869,7 @@ class MeetingPipeline:
                 # ошибочного исполнителя, а не только не ставить нового. Прежде `дополнить_исполнителя` заполнял
                 # лишь пустого, и Фадеева оставалась в прежних задачах.
                 _pend = g.pending or {}
-                if _pend.get("reason") == "addressee" and _pend.get("name"):
+                if _pend.get("reason") in ("addressee", "assignee_rejected") and _pend.get("name"):
                     _откл = " ".join(str(_pend["name"]).lower().replace("ё", "е").split())
                     for _i, (_tid, _q, _a, _s0) in enumerate(known):
                         _aн = " ".join((_a or "").lower().replace("ё", "е").split())
@@ -1895,10 +1896,11 @@ class MeetingPipeline:
                     if hit > 0:
                         hit_kept(hit)
                         дополнить_исполнителя(hit, who)
-                        # 01.12.2026: исполнителя сняли как адресата — человек должен узнать об этом карточкой,
+                        # 01.12.2026: исполнителя сняли стражем — человек должен узнать об этом карточкой,
                         # даже когда задача уже заведена (иначе правка «молча» меняет ответственного).
-                        if (g.pending or {}).get("reason") == "addressee":
-                            self._карточка_адресата(project_id, meeting_id, hit, d, g)
+                        _пр = (g.pending or {}).get("reason")
+                        if _пр in ("addressee", "assignee_rejected"):
+                            self._карточка_адресата(project_id, meeting_id, hit, d, g, reason=_пр)
                     repeats += 1
                     continue  # повторный прогон той же встречи: эта задача уже заведена
                 срок_след: dict = {}
@@ -2374,6 +2376,10 @@ class MeetingPipeline:
                             # 01.12.2026: названный — адресат/объект («с Фадеевой», «у Фадеевой»), а не исполнитель:
                             # задача заведена без него, человек отвечает карточкой «кто исполнитель?».
                             self._карточка_адресата(project_id, meeting_id, tid, d, g)
+                            continue
+                        elif pend["reason"] == "assignee_rejected" and not pend["candidates"]:
+                            # иной отказ стража без списка выбора (например, «фамилия не названа») — та же карточка
+                            self._карточка_адресата(project_id, meeting_id, tid, d, g, reason="assignee_rejected")
                             continue
                         else:
                             all_t = self.reg.list(project_id, None)
