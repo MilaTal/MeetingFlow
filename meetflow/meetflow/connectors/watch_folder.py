@@ -47,6 +47,19 @@ STOPPED_DIR = "остановлено"   # прогон остановлен п�
 SKIP_WORDS = ("не брать",)
 
 
+def хэш_файла(файл: Path, кусок: int = 8 * 1024 * 1024) -> str:
+    """X4 (аудит 29.11): sha256 файла ПОТОКОМ кусками (8 МБ), не `read_bytes` целиком — видео GB-размера больше не
+    даёт пик памяти в размер записи и полный сетевой read одним куском. Значение хэша то же (тот же sha256)."""
+    h = hashlib.sha256()
+    with open(файл, "rb") as f:
+        while True:
+            б = f.read(кусок)
+            if not б:
+                break
+            h.update(б)
+    return h.hexdigest()
+
+
 def дата_по_времени(файл: Path, сегодня: date | None = None) -> date | None:
     """День записи по времени изменения файла — только когда оно правдоподобно (16.11.2026).
 
@@ -139,7 +152,7 @@ class FolderIntake:
                     self._reported_no_date.add(f.name)
                     res.no_date.append(f.name)
                 continue
-            dg = hashlib.sha256(f.read_bytes()).hexdigest()
+            dg = хэш_файла(f)   # X4: потоком кусками, не read_bytes (без GB-пика памяти на больших записях)
             if dg in self.known:
                 res.duplicates.append(f.name)
                 self.done(f)
