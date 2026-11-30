@@ -953,6 +953,18 @@ class MeetingPipeline:
         return out
 
     # ---------------------------------------------------------------- приём
+    def _карточка_адресата(self, project_id: int, meeting_id: int, task_id: int, d, g) -> None:
+        """Карточка «кто исполнитель?»: названный — адресат/объект («переговорить с Фадеевой», «уточнить у Фадеевой»).
+
+        01.12.2026, слово владелицы (встреча 52): Фадеева была в задачах ответственной только потому, что звучала
+        адресатом. Задача остаётся без исполнителя; человек отвечает карточкой, выбор ставит исполнителя в неё же."""
+        self.cards.open(project_id, "assign_person",
+                        f"Кто исполнитель: {d.assignee} — {g.description[:100]}",
+                        {"task_id": task_id, "description": g.description, "quote": g.quote,
+                         "mention": d.assignee, "reason": "addressee", "marks": [], "candidates": []},
+                        meeting_id)
+        g.pending = None
+
     def _свести_дубли(self, meeting_id: int) -> list[int]:
         """Снять активные дубли задач этой встречи, отличающиеся «чуть-чуть» (слово владелицы 22.11.2026).
 
@@ -964,15 +976,30 @@ class MeetingPipeline:
                           "ORDER BY id", (meeting_id,))
         оставлены: list[dict] = []
         снято: list[int] = []
+        карточки_дублей: set[tuple] = set()
         for r in строки:
             дубль = next((k for k in оставлены
                           if похожи_как_дубли(r["description"] or "", k["description"] or "")), None)
             if дубль is None:
                 оставлены.append(dict(r))
                 continue
-            # Разные исполнители — разные поручения, даже если слова похожи.
+            # Разные исполнители — разные поручения, даже если слова похожи. Политику не меняем (решение владелицы
+            # «конфликт → не сливать»), но и НЕ МОЛЧА (слово 01.12.2026): одна карточка на пару — «та же формулировка,
+            # разные корректные исполнители»; если один из них был адресатом, его снимет страж до этой проверки.
             if (r["assignee"] or "").strip() and (дубль["assignee"] or "").strip() \
                     and r["assignee"] != дубль["assignee"]:
+                ключ = tuple(sorted((int(дубль["id"]), int(r["id"]))))
+                if ключ not in карточки_дублей:
+                    карточки_дублей.add(ключ)
+                    встреча = self.s.q("SELECT project_id FROM meetings WHERE id=?", (meeting_id,))
+                    if встреча:
+                        self.cards.open(int(встреча[0]["project_id"]), "duplicate_assignees",
+                                        f"Дубли с разными исполнителями: {дубль['assignee']} / {r['assignee']} — "
+                                        f"{(r['description'] or '')[:80]}",
+                                        {"task_ids": [int(дубль["id"]), int(r["id"])],
+                                         "assignees": [дубль["assignee"], r["assignee"]],
+                                         "description": r["description"]},
+                                        meeting_id)
                 оставлены.append(dict(r))
                 continue
             if (r["assignee"] or "").strip() and not (дубль["assignee"] or "").strip():
@@ -1836,6 +1863,26 @@ class MeetingPipeline:
                 # причин сразу после сторожа — иначе они уводили черновик в held_task (карточка без задачи).
                 if g.reasons:
                     g.reasons = [r for r in g.reasons if r not in ("question_not_assignment", "negation_in_quote")]
+                # 01.12.2026 (встреча 52, слово владелицы): страж отклонил исполнителя как адресата/объекта
+                # («переговорить с Фадеевой», «уточнить у Фадеевой») — пересборка обязана СНЯТЬ уже записанного
+                # ошибочного исполнителя, а не только не ставить нового. Прежде `дополнить_исполнителя` заполнял
+                # лишь пустого, и Фадеева оставалась в прежних задачах.
+                _pend = g.pending or {}
+                if _pend.get("reason") == "addressee" and _pend.get("name"):
+                    _откл = " ".join(str(_pend["name"]).lower().replace("ё", "е").split())
+                    for _i, (_tid, _q, _a, _s0) in enumerate(known):
+                        _aн = " ".join((_a or "").lower().replace("ё", "е").split())
+                        # Совпадение — по цитате ИЛИ по формулировке (модель при пересборке переписывает цитату
+                        # чуть иначе; проверено на встрече 52: три задачи не снялись из-за разницы цитат).
+                        _похоже = _q == g.quote or jaccard(set(stems(g.description)), _s0) >= 0.6
+                        if _похоже and _aн and (_aн == _откл or _aн.split()[0] == _откл.split()[0]):
+                            _t = self.s.get("tasks", _tid)
+                            if _t and _t.get("status") == "active" and (_t.get("assignee") or "").strip():
+                                self.s.update("tasks", _tid, assignee=None)
+                                self.reg._history(_tid, _t["status"], _t["status"], "meeting",
+                                                  f"исполнитель снят при пересборке: «{_a}» — адресат/объект, "
+                                                  "а не исполнитель")
+                            known[_i] = (_tid, _q, "", _s0)
                 who = g.assignee.label if g.assignee else ""
                 # След исполнителя (записка 06.11.2026): что вернула модель и какое правило сняло имя. Бесплатно, и
                 # без этого разбивка «почему исполнителя нет» делается только чтением записи по каждой задаче.
@@ -1848,6 +1895,10 @@ class MeetingPipeline:
                     if hit > 0:
                         hit_kept(hit)
                         дополнить_исполнителя(hit, who)
+                        # 01.12.2026: исполнителя сняли как адресата — человек должен узнать об этом карточкой,
+                        # даже когда задача уже заведена (иначе правка «молча» меняет ответственного).
+                        if (g.pending or {}).get("reason") == "addressee":
+                            self._карточка_адресата(project_id, meeting_id, hit, d, g)
                     repeats += 1
                     continue  # повторный прогон той же встречи: эта задача уже заведена
                 срок_след: dict = {}
@@ -2319,6 +2370,11 @@ class MeetingPipeline:
                             cands = [{"id": p.id, "name": p.label, "hints": [f"рядом: {x}" for x in pend["marks"]]}
                                      for p in pend["candidates"]]
                             title = f"Тот же или новый: {d.assignee} — {g.description[:100]}"
+                        elif pend["reason"] == "addressee":
+                            # 01.12.2026: названный — адресат/объект («с Фадеевой», «у Фадеевой»), а не исполнитель:
+                            # задача заведена без него, человек отвечает карточкой «кто исполнитель?».
+                            self._карточка_адресата(project_id, meeting_id, tid, d, g)
+                            continue
                         else:
                             all_t = self.reg.list(project_id, None)
                             hints = {h["name"]: h for h in team.candidate_hints(d.assignee or "", g.description,
