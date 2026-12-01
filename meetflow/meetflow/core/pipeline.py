@@ -2814,6 +2814,7 @@ class MeetingPipeline:
                 # вызова нет; сбой/предел вызовов — черновик остаётся как есть, сохранение НЕ блокируется.
                 try:
                     from . import fakty_protokola as _fp, reestr_tem as _rt
+                    _источник = ""
                     if protocol_md and (source.text or "").strip():
                         _источник = source.text + ("\n" + notes_text if notes_text else "")
                         _проекты = self.s.q("SELECT name, aliases FROM projects WHERE deleted=0 AND archived=0")
@@ -2863,6 +2864,20 @@ class MeetingPipeline:
                     self.step_failed(project_id, meeting_id, "Дополнение пропусков", exc)
                 # 29.11 (п8 владелицы, зеркало Планёрки): реестр после повествования, контроль-блок в самый конец.
                 protocol_md = перенести_реестр_вниз(protocol_md)
+                # 01.12.2026 (паритет с ПЛ, слово владелицы): контроль итогового протокола тремя точками
+                # (Anthropic → Qwen API → DeepSeek). Сбой/отказ не роняет сборку; блок честно говорит «не выполнен».
+                try:
+                    from . import control_kachestva as _кк
+                    _строка_контроля = _кк.контролировать(встреча=meeting_id, источник=_источник,
+                                                          протокол=protocol_md)
+                    _блок = _кк.блок_текст(_строка_контроля)
+                    if _блок:
+                        protocol_md = protocol_md.rstrip() + "\n\n" + _блок
+                    _доп_строка = _кк.строка_build_note(_строка_контроля)
+                    if _доп_строка:
+                        _примечание = (_примечание + "; " + _доп_строка).strip("; ")
+                except Exception as exc:  # noqa: BLE001 — контроль не должен отменять сохранённый протокол
+                    self.step_failed(project_id, meeting_id, "Контроль качества", exc)
                 self.s.update("meetings", meeting_id, protocol_md=protocol_md, protocol_built_at=built,
                               built_from=[s["name"] for s in srcs], build_note=_примечание)
                 # паспорт принятого протокола (12.11.2026): после пересборки сверяем числа и фразы; расхождение —
