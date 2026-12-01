@@ -575,7 +575,9 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
 
         24.11.2026: во время сборки база занята записью, и прежний `/health` ждал её до 30 с — сторож живости считал
         службу упавшей и перезапускал её, а новая обёртка снимала «старый замок» и обрывала сборку. Теперь при
-        занятой базе отвечаем сразу: живы, заняты."""
+        занятой базе отвечаем сразу: живы, заняты.
+        01.12.2026: на SMB каждое новое соединение — ~330 мс, а COUNT по sources без индекса — ~775 мс. Соединение
+        проверки держим постоянным (своё на поток), голоса кэшируем на 5 с (портал спрашивает раз в 15 с)."""
         if not _база_свободна():
             return {"ok": True, "theme": theme.id, "busy": True,
                     "busy_что": {"что": "база занята сборкой или записью"},
@@ -587,23 +589,52 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
             что = {"что": "разделение по голосам (второй этап)", **golosa.идёт}
         # `started_at` — когда поднялся процесс (09.11.2026): по нему видно, работает ли служба на текущем коде,
         # без ручного wmic и без времени в журнале обёртки
+        ожидают, состояние = _голоса_кэш()
         return {"ok": True, "theme": theme.id, "busy": bool(что), "busy_что": что,
-                "голоса_ожидают": golosa.ожидают(), "голоса_состояние": golosa.состояние,
+                "голоса_ожидают": ожидают, "голоса_состояние": состояние,
                 "очередь": _очередь_по_стадиям(intake),   # P0-4 (30.11): глубина по стадиям ASR/сборка
                 "started_at": _ЗАПУСК.isoformat(timespec="seconds")}
+
+    _health_local = threading.local()
+    _голоса_кэш_данные = {"at": 0.0, "ожидают": 0, "состояние": ""}
+    _голоса_кэш_замок = threading.Lock()
+
+    def _health_conn() -> sqlite3.Connection:
+        """Постоянное соединение проверки на поток: новое соединение к SMB стоило ~330 мс на каждый /health."""
+        conn = getattr(_health_local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(store.path, timeout=0.7, check_same_thread=False)
+            conn.execute("PRAGMA busy_timeout=700")
+            _health_local.conn = conn
+        return conn
+
+    def _голоса_кэш() -> tuple[int, str]:
+        сейчас = time.monotonic()
+        with _голоса_кэш_замок:
+            if сейчас - float(_голоса_кэш_данные["at"]) < 5.0:
+                return int(_голоса_кэш_данные["ожидают"]), str(_голоса_кэш_данные["состояние"])
+        ожидают = golosa.ожидают()
+        состояние = golosa.состояние
+        with _голоса_кэш_замок:
+            _голоса_кэш_данные.update(at=сейчас, ожидают=ожидают, состояние=состояние)
+        return ожидают, состояние
 
 
     def _база_свободна(секунд: float = 0.7) -> bool:
         """Отвечает ли база прямо сейчас. Во время сборки она занята записью — ждать нельзя (24.11.2026): проверка
-        идёт своим соединением с коротким ожиданием, чтобы `/health` отвечал за доли секунды, а не за 30."""
+        идёт постоянным соединением с коротким ожиданием, чтобы `/health` отвечал за доли секунды, а не за 30."""
         try:
-            c = sqlite3.connect(store.path, timeout=секунд)
-            try:
-                c.execute("select 1 from settings limit 1").fetchone()
-                return True
-            finally:
-                c.close()
+            _health_conn().execute("select 1 from settings limit 1").fetchone()
+            return True
         except Exception:  # noqa: BLE001 — занята или недоступна: это ответ «заняты», а не падение
+            # битое/закрытое соединение не должно навсегда оставить health в «занято»: в следующий раз откроем новое
+            try:
+                conn = getattr(_health_local, "conn", None)
+                if conn is not None:
+                    conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            _health_local.conn = None
             return False
 
     def _busy(intake_service) -> dict:

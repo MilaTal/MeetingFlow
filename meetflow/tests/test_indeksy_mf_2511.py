@@ -9,5 +9,6 @@ def test_индексы_создаются_при_старте():
     assert "ix_mf_protocol_versions_meeting" in имена
     assert "ix_mf_tasks_status" in имена
     assert "ix_mf_cards_meeting_kind_status" in имена
+    assert "ix_mf_sources_voice_state" in имена      # 01.12.2026: COUNT голосов в /health без индекса — 775 мс на SMB
     s._ensure_indexes()  # повторный вызов не падает
     s.close() if hasattr(s, "close") else None

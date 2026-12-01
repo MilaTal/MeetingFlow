@@ -201,6 +201,8 @@ class Store:
         ("ix_mf_cards_meeting_kind_status", "cards", ["meeting_id", "kind", "status"]),
         ("ix_mf_task_history_task", "task_history", ["task_id"]),
         ("ix_mf_meetings_project_date", "meetings", ["project_id", "date"]),
+        # 01.12.2026: /health считает sources по voice_state/removed_at; без индекса COUNT на SMB — 775 мс
+        ("ix_mf_sources_voice_state", "sources", ["voice_state", "removed_at"]),
     ]
 
     def _ensure_indexes(self) -> None:
