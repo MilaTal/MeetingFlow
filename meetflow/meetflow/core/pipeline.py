@@ -2302,6 +2302,8 @@ class MeetingPipeline:
                                 _ошибок_пакетов += 1
                                 self.step_failed(project_id, meeting_id, f"Протокол, пакет тем {_н}", exc)
                         sections = {k: ("\n\n".join(v) or None) for k, v in _части.items()}
+                        logger.info("Протокол пакетами тем (встреча id=%s): пакетов %s, ошибок %s",
+                                    meeting_id, len(_пакеты_тем), _ошибок_пакетов)
                         if _ошибок_пакетов:
                             self.cards.open(project_id, "technical",
                                             "Протокол собирался пакетами тем — часть не собрана",
