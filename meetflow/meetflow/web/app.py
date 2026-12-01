@@ -753,10 +753,11 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
         if pid:
             project_or_404(pid)
             rows = store.q("SELECT id, date, label, protocol_built_at, project_id FROM meetings "
-                           "WHERE project_id=? ORDER BY date DESC", (pid,))
+                           "WHERE project_id=? AND deleted_at IS NULL ORDER BY date DESC", (pid,))
         else:
             rows = store.q("SELECT m.id, m.date, m.label, m.protocol_built_at, m.project_id, p.name AS project_name "
-                           "FROM meetings m LEFT JOIN projects p ON p.id=m.project_id ORDER BY m.date DESC, p.name")
+                           "FROM meetings m LEFT JOIN projects p ON p.id=m.project_id "
+                           "WHERE m.deleted_at IS NULL ORDER BY m.date DESC, p.name")
         from ..core.nazvanie_vstrechi import для_показа
         for r in rows:
             r["has_protocol"] = bool(r.pop("protocol_built_at"))
@@ -778,7 +779,7 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
         project_or_404(pid)
         rows = store.q("SELECT m.id, m.date, m.label, m.topic, m.plan_built_at, m.protocol_built_at, "
                        "(SELECT COUNT(*) FROM sources s WHERE s.meeting_id=m.id AND s.removed_at IS NULL) AS sources "
-                       "FROM meetings m WHERE m.project_id=? ORDER BY m.date DESC", (pid,))
+                       "FROM meetings m WHERE m.project_id=? AND m.deleted_at IS NULL ORDER BY m.date DESC", (pid,))
         for r in rows:
             r["has_plan"] = bool(r.pop("plan_built_at"))
             r["has_protocol"] = bool(r.pop("protocol_built_at"))
