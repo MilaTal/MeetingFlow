@@ -2295,9 +2295,15 @@ class MeetingPipeline:
                                 контроль=getattr(self, "_контроль_блок", ""), context=контекст)
                             try:
                                 out = self._call(self.gen, budget, f"protocol:{_н}", sysm, user, meeting_id)
+                                часть_разделов = 0
                                 for k, v in _dict(out, "sections").items():
                                     if k in _части and str(v or "").strip():
                                         _части[k].append(str(v).strip()[:20000])
+                                        часть_разделов += 1
+                                if not часть_разделов:
+                                    _ошибок_пакетов += 1
+                                    logger.warning("Протокол, пакет тем %s/%s: пустые разделы (ключи: %s)",
+                                                   _н, len(_пакеты_тем), list(_dict(out, "sections"))[:8])
                             except Exception as exc:  # noqa: BLE001 — один пакет не отменяет остальные
                                 _ошибок_пакетов += 1
                                 self.step_failed(project_id, meeting_id, f"Протокол, пакет тем {_н}", exc)
