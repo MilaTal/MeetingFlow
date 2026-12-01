@@ -240,7 +240,11 @@ class PointLLM(LLMConnector):
     name = "point"
 
     def __init__(self, point: str, ep: dict, max_answer_tokens: int = 4096, journal_path: Path | None = None,
-                 timeout: float = 900, attempts: int = 2):
+                 timeout: float | None = None, attempts: int = 2):
+        # 02.12.2026: залипшее соединение с Qwen API держало сборку 15 минут и на это время закрывало /health
+        # (портал показывал «MeetFlow недоступен»). Потолок одного соединения задаётся средой, по умолчанию 900 с.
+        if timeout is None:
+            timeout = float(os.environ.get("MEETFLOW_LLM_TIMEOUT", "900") or 900)
         self.point, self.ep = point, dict(ep)
         self.route = mr._route(point, ep)
         self.model = ep.get("model") or ""
