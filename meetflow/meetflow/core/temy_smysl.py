@@ -97,11 +97,17 @@ def пакеты(реестр: list[dict], по: int = 4) -> list[list[dict]]:
     return [реестр[i:i + по] for i in range(0, len(реестр), по)]
 
 
+def строки_для_тем(source_text: str) -> list[str]:
+    """Строки, по которым строится реестр тем: короткие реплики не считаются. Тем же списком режутся окна
+    фрагментов для пакетной генерации — номера строк тем и фрагмента обязаны совпадать."""
+    return [x for x in (source_text or "").splitlines() if len(x.strip()) > 8]
+
+
 def темы(source_text: str, aliases: dict[str, str] | None = None,
          granularity: str = "fine") -> list[dict]:
     """Реестр тем по смыслу: [{id,title,line_from,line_to,weight,реплик,projects,kind,windows,цитата}]."""
     aliases = {k: (v or "") for k, v in (aliases or {}).items() if k and k.strip()}
-    строки = [x for x in (source_text or "").splitlines() if len(x.strip()) > 8]
+    строки = строки_для_тем(source_text)
     if not строки:
         return []
     out: list[dict] = []
