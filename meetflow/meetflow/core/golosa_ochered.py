@@ -15,11 +15,38 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 СОСТОЯНИЕ_ЖДЁТ = "ждут голоса (потом)"
+# 01.12.2026, слово владелицы: протокол без голосов не оставляем навсегда. Если диаризация не удалась,
+# сервисная ветка повторяет разбор до 3 раз с интервалом 30 минут; при успехе протокол пересобирается сам.
+ПОВТОРОВ_ГОЛОСОВ = max(0, int(os.environ.get("MEETFLOW_VOICE_RETRIES", "3") or 3))
+ПАУЗА_ПОВТОРА_МИНУТ = max(1, int(os.environ.get("MEETFLOW_VOICE_RETRY_MINUTES", "30") or 30))
+
+
+def _мета(значение) -> dict:
+    import json
+    try:
+        return json.loads(значение or "{}") if isinstance(значение, str) else dict(значение or {})
+    except (ValueError, TypeError):
+        return {}
+
+
+def _запланировать_повтор(meta: dict) -> None:
+    """Сбой диаризации: до 3 повторов через 30 минут; после третьего — только ручной повтор."""
+    count = int(meta.get("voice_retry_count") or 0)
+    if count == 0:
+        count = 1                      # первый сбой — это попытка 1, дальше ещё две
+    meta["voice_retry_count"] = count
+    if count < ПОВТОРОВ_ГОЛОСОВ:
+        meta["voice_retry_next_at"] = (datetime.now() + timedelta(minutes=ПАУЗА_ПОВТОРА_МИНУТ)) \
+            .isoformat(timespec="seconds")
+    else:
+        meta.pop("voice_retry_next_at", None)
 
 
 class GolosaOchered:
@@ -81,6 +108,35 @@ class GolosaOchered:
             self._лог(f"после перезапуска в очередь голосов возвращено записей: {n}")
         return n
 
+    def _взять_должный_повтор(self) -> list[dict]:
+        """01.12.2026: после сбоя диаризации — до 3 повторов с интервалом 30 минут, пока запись на диске.
+
+        Протокол уже собран без голосов; повтор идёт фоном. При успехе `_разобрать` сам ставит пересборку.
+        """
+        import json
+        сейчас = datetime.now()
+        for row in self.s.q("SELECT * FROM sources WHERE removed_at IS NULL AND voice_state LIKE 'сбой%' ORDER BY id"):
+            meta = _мета(row.get("meta"))
+            путь = Path(str(meta.get("media_path") or ""))
+            if not meta.get("media_path") or not путь.is_file():
+                continue
+            if int(meta.get("voice_retry_count") or 0) >= ПОВТОРОВ_ГОЛОСОВ:
+                continue
+            когда = str(meta.get("voice_retry_next_at") or "")
+            if когда:
+                try:
+                    due = datetime.fromisoformat(когда)
+                except ValueError:
+                    due = сейчас
+                if due > сейчас:
+                    continue
+            meta["voice_retry_count"] = int(meta.get("voice_retry_count") or 0) + 1
+            self.s.update("sources", row["id"], voice_state=СОСТОЯНИЕ_ЖДЁТ,
+                          meta=json.dumps(meta, ensure_ascii=False))
+            self._лог(f"повтор голосов {meta['voice_retry_count']} из {ПОВТОРОВ_ГОЛОСОВ}: источник {row['id']}")
+            return self.s.q("SELECT * FROM sources WHERE id=?", (row["id"],))
+        return []
+
     def _цикл(self) -> None:
         while not self._stop.is_set():
             try:
@@ -90,6 +146,8 @@ class GolosaOchered:
                     continue
                 row = self.s.q("SELECT * FROM sources WHERE removed_at IS NULL AND voice_state=? ORDER BY id LIMIT 1",
                                (СОСТОЯНИЕ_ЖДЁТ,))
+                if not row:
+                    row = self._взять_должный_повтор()
                 if not row:
                     self.состояние = "ждёт: записей в очереди нет"
                     self._stop.wait(self.pause)
@@ -134,14 +192,21 @@ class GolosaOchered:
         try:
             self.pipe._voice_step(project_id, mid, путь, doc, row.get("name") or "")
             причина = str(doc.meta.get("voice_error") or "")
-            self.s.update("sources", sid, text=doc.text, meta=json.dumps(doc.meta, ensure_ascii=False),
-                          voice_state=("сбой: " + причина[:300]) if причина else "готово")
-            разобралось = not причина
             if причина:
-                # деградация видна человеку: протокол остался без подписей, причина названа
+                _запланировать_повтор(doc.meta)
+                self.s.update("sources", sid, text=doc.text, voice_state=("сбой: " + причина[:300]),
+                              meta=json.dumps(doc.meta, ensure_ascii=False))
+                # деградация видна человеку: протокол остался без подписей, причина и номер повтора названы
                 self.pipe.cards.open(project_id, "technical", "Голоса не разобраны — протокол остался без подписей",
-                                     {"source_id": sid, "file": str(путь), "причина": причина[:300]}, mid)
-            elif doc.meta.get("signed_lines"):
+                                     {"source_id": sid, "file": str(путь), "причина": причина[:300],
+                                      "повтор": f"{doc.meta.get('voice_retry_count')} из {ПОВТОРОВ_ГОЛОСОВ}"}, mid)
+            else:
+                for ключ in ("voice_retry_next_at", "voice_retry_count", "voice_error"):
+                    doc.meta.pop(ключ, None)
+                self.s.update("sources", sid, text=doc.text, voice_state="готово",
+                              meta=json.dumps(doc.meta, ensure_ascii=False))
+            разобралось = not причина
+            if not причина and doc.meta.get("signed_lines"):
                 # протокол собран без голосов — пересобираем, чтобы подписи говорящих попали в документ
                 q = getattr(self.pipe, "queue", None)
                 if q:
@@ -150,8 +215,12 @@ class GolosaOchered:
                     self.pipe.run(project_id, mid)
         except Exception as exc:  # noqa: BLE001 — деградация: протокол без голосов остаётся
             self.s.update("sources", sid, voice_state=f"сбой: {type(exc).__name__}: {str(exc)[:200]}")
+            doc.meta["voice_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+            _запланировать_повтор(doc.meta)
+            self.s.update("sources", sid, meta=json.dumps(doc.meta, ensure_ascii=False))
             self.pipe.cards.open(project_id, "technical", "Голоса не разобраны — протокол остался без подписей",
-                                 {"source_id": sid, "file": str(путь)}, mid)
+                                 {"source_id": sid, "file": str(путь), "причина": str(doc.meta["voice_error"])[:300],
+                                  "повтор": f"{doc.meta.get('voice_retry_count')} из {ПОВТОРОВ_ГОЛОСОВ}"}, mid)
         finally:
             self.идёт = None
         # Запись убираем только после удачного разбора (12.11.2026): при сбое она остаётся — иначе повтор шага
