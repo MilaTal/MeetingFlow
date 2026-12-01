@@ -2236,6 +2236,10 @@ class MeetingPipeline:
                     from . import topics
                     from . import kontekst_protokola
                     from . import reestr_tem as _рт, fakty_protokola as _фп
+                    from .source_windows import окна_текста as _окна_текста
+                    # 01.12.2026: длинные строки распознавания (по 7–8 минут) режем на окна 300–500 знаков
+                    # ТОЛЬКО для реестра тем/подсказки; задачи и цитаты продолжают работать по исходному тексту.
+                    _текст_модели = _окна_текста(safe_source.text)
                     # 01.12.2026, зеркало Планёрки (её meeting_pipeline.py:2580+): каркас тем и чек-лист фактов
                     # идут в ПЕРВЫЙ запрос черновика. Без них модель не обязана закрывать середину записи —
                     # именно поэтому в MF повторялись ошибки, уже исправленные в ПЛ.
@@ -2247,7 +2251,7 @@ class MeetingPipeline:
                             _aliases[_p["name"]] = ", ".join(json.loads(_p["aliases"] or "[]"))
                         except (ValueError, TypeError):
                             _aliases[_p["name"]] = ""
-                    _реестр = _рт.темы(safe_source.text, _aliases)
+                    _реестр = _рт.темы(_текст_модели, _aliases)
                     _каркас_тем = ""
                     if _реестр:
                         _тем = len(_реестр)
@@ -2262,12 +2266,12 @@ class MeetingPipeline:
                             "Решения и поручения с исполнителем и сроком, если названы, сохраняются в финальной "
                             "редакции; цифры, сроки, имена не теряются.\n"
                             + _рт.краткий_список(_реестр) + "\n\n")
-                    _факты_чек = _фп.чек_лист(safe_source.text)
+                    _факты_чек = _фп.чек_лист(_текст_модели)
                     _факты_блок = (
                         "### Факты, которые прозвучали — ВНЕСИ КАЖДЫЙ в текст соответствующей темы\n"
                         f"{_факты_чек}\n\n" if _факты_чек else "")
                     контекст = kontekst_protokola.паспорт(self.s, project_id, meeting, safe_source.text)
-                    sysm, user = self.pb.protocol(скелет_модели, safe_source.text, notes_text,
+                    sysm, user = self.pb.protocol(скелет_модели, _текст_модели, notes_text,
                                                   participants=participants, leader=leader,
                                                   topic_hint=(topics.подсказка_протокола(self._topic(meeting))
                                                               + _каркас_тем + _факты_блок),
