@@ -1104,6 +1104,10 @@ class MeetingPipeline:
         видеть точку, длительность и число реплик (замечание к тестовой встрече 26.10.2026).
         """
         meta = doc.meta
+        # 02.12.2026: прошлый сбой голосов не должен «отравлять» успешную попытку. У source22 (89 мин) разбор
+        # завершился (подписи 1412, ФИО 5), но в meta с 26.11 лежал voice_error «NameError: logger» — очередь
+        # прочитала его как новый сбой, протокол не пересобрался, запись встала на повтор ещё на 3 часа.
+        meta.pop("voice_error", None)
         record = {
             "meeting_id": meeting_id, "file": filename, "route": meta.get("route") or meta.get("model") or "",
             "model": meta.get("model") or "", "device": meta.get("device") or "",

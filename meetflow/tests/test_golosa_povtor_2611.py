@@ -33,3 +33,26 @@ def test_повтор_голосов_не_падает_на_логировани
     pipe._voice_step(project, meeting, wav, doc, "запись.wav")
     assert вызовы["n"] == 2, вызовы                      # повтор состоялся, а не умер на логировании
     assert not doc.meta.get("voice_error"), doc.meta.get("voice_error")
+
+
+def test_старый_voice_error_не_отравляет_успешный_разбор(make_pipe, store, project, meeting, tmp_path, monkeypatch):
+    """02.12.2026, живой source22: разбор завершился (подписи 1412, ФИО 5), но в meta с 26.11 лежал
+    voice_error — очередь приняла его за новый сбой, протокол не пересобрался, запись ушла на повтор.
+    Успешный шаг обязан снять прошлую ошибку."""
+    pipe = make_pipe()
+    wav = tmp_path / "запись.wav"
+    wav.write_bytes(b"RIFF" + b"\x00" * 64)
+    doc = SourceDoc("запись.wav", SourceKind.TRANSCRIPT, "[00:00:01] текст", {
+        "segment_lines": ["текст"], "segment_times": [[1.0, 2.0]], "media_seconds": 2,
+        "voice_error": "NameError: name 'logger' is not defined",
+    })
+
+    def процесс(wav_path, text, meta, **kw):
+        return {"text": text, "speakers": 1, "signed_lines": 1, "names": {"Говорящий 1": "Иванов Иван"},
+                "base": {}, "contribution": {}, "clips": [], "diarization": {"seconds": 1, "device": "cpu"},
+                "notes": []}
+
+    monkeypatch.setattr(pl.voice_step, "process", процесс)
+    pipe._voice_step(project, meeting, wav, doc, "запись.wav")
+    assert not doc.meta.get("voice_error"), doc.meta.get("voice_error")
+    assert doc.meta.get("signed_lines") == 1
