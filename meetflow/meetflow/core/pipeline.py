@@ -2239,9 +2239,14 @@ class MeetingPipeline:
                     # 01.12.2026, зеркало Планёрки (её meeting_pipeline.py:2580+): каркас тем и чек-лист фактов
                     # идут в ПЕРВЫЙ запрос черновика. Без них модель не обязана закрывать середину записи —
                     # именно поэтому в MF повторялись ошибки, уже исправленные в ПЛ.
-                    _aliases = {p["name"]: ", ".join(json.loads(p["aliases"] or "[]"))
-                                for p in self.s.q("SELECT name, aliases FROM projects WHERE deleted=0 AND archived=0")
-                                if p.get("name")}
+                    _aliases = {}
+                    for _p in self.s.q("SELECT name, aliases FROM projects WHERE deleted=0 AND archived=0"):
+                        if not _p.get("name"):
+                            continue
+                        try:
+                            _aliases[_p["name"]] = ", ".join(json.loads(_p["aliases"] or "[]"))
+                        except (ValueError, TypeError):
+                            _aliases[_p["name"]] = ""
                     _реестр = _рт.темы(safe_source.text, _aliases)
                     _каркас_тем = ""
                     if _реестр:
