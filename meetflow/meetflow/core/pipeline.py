@@ -1104,6 +1104,10 @@ class MeetingPipeline:
         видеть точку, длительность и число реплик (замечание к тестовой встрече 26.10.2026).
         """
         meta = doc.meta
+        # 02.12.2026: прошлый сбой голосов не должен «отравлять» успешную попытку. У source22 (89 мин) разбор
+        # завершился (подписи 1412, ФИО 5), но в meta с 26.11 лежал voice_error «NameError: logger» — очередь
+        # прочитала его как новый сбой, протокол не пересобрался, запись встала на повтор ещё на 3 часа.
+        meta.pop("voice_error", None)
         record = {
             "meeting_id": meeting_id, "file": filename, "route": meta.get("route") or meta.get("model") or "",
             "model": meta.get("model") or "", "device": meta.get("device") or "",
@@ -2295,13 +2299,21 @@ class MeetingPipeline:
                                 контроль=getattr(self, "_контроль_блок", ""), context=контекст)
                             try:
                                 out = self._call(self.gen, budget, f"protocol:{_н}", sysm, user, meeting_id)
+                                часть_разделов = 0
                                 for k, v in _dict(out, "sections").items():
                                     if k in _части and str(v or "").strip():
                                         _части[k].append(str(v).strip()[:20000])
+                                        часть_разделов += 1
+                                if not часть_разделов:
+                                    _ошибок_пакетов += 1
+                                    logger.warning("Протокол, пакет тем %s/%s: пустые разделы (ключи: %s)",
+                                                   _н, len(_пакеты_тем), list(_dict(out, "sections"))[:8])
                             except Exception as exc:  # noqa: BLE001 — один пакет не отменяет остальные
                                 _ошибок_пакетов += 1
                                 self.step_failed(project_id, meeting_id, f"Протокол, пакет тем {_н}", exc)
                         sections = {k: ("\n\n".join(v) or None) for k, v in _части.items()}
+                        logger.info("Протокол пакетами тем (встреча id=%s): пакетов %s, ошибок %s",
+                                    meeting_id, len(_пакеты_тем), _ошибок_пакетов)
                         if _ошибок_пакетов:
                             self.cards.open(project_id, "technical",
                                             "Протокол собирался пакетами тем — часть не собрана",
