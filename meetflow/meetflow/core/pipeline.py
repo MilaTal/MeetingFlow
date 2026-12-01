@@ -2236,6 +2236,11 @@ class MeetingPipeline:
                     from . import topics
                     from . import kontekst_protokola
                     from . import reestr_tem as _рт, fakty_protokola as _фп
+                    from . import temy_smysl as _тс
+                    from .source_windows import окна_текста as _окна_текста
+                    # 01.12.2026: длинные строки распознавания (по 7–8 минут) режем на окна 300–500 знаков
+                    # ТОЛЬКО для реестра тем/подсказки; задачи и цитаты продолжают работать по исходному тексту.
+                    _текст_модели = _окна_текста(safe_source.text)
                     # 01.12.2026, зеркало Планёрки (её meeting_pipeline.py:2580+): каркас тем и чек-лист фактов
                     # идут в ПЕРВЫЙ запрос черновика. Без них модель не обязана закрывать середину записи —
                     # именно поэтому в MF повторялись ошибки, уже исправленные в ПЛ.
@@ -2247,7 +2252,7 @@ class MeetingPipeline:
                             _aliases[_p["name"]] = ", ".join(json.loads(_p["aliases"] or "[]"))
                         except (ValueError, TypeError):
                             _aliases[_p["name"]] = ""
-                    _реестр = _рт.темы(safe_source.text, _aliases)
+                    _реестр = _тс.темы(_текст_модели, _aliases)
                     _каркас_тем = ""
                     if _реестр:
                         _тем = len(_реестр)
@@ -2262,29 +2267,66 @@ class MeetingPipeline:
                             "Решения и поручения с исполнителем и сроком, если названы, сохраняются в финальной "
                             "редакции; цифры, сроки, имена не теряются.\n"
                             + _рт.краткий_список(_реестр) + "\n\n")
-                    _факты_чек = _фп.чек_лист(safe_source.text)
+                    _факты_чек = _фп.чек_лист(_текст_модели)
                     _факты_блок = (
                         "### Факты, которые прозвучали — ВНЕСИ КАЖДЫЙ в текст соответствующей темы\n"
                         f"{_факты_чек}\n\n" if _факты_чек else "")
                     контекст = kontekst_protokola.паспорт(self.s, project_id, meeting, safe_source.text)
-                    sysm, user = self.pb.protocol(скелет_модели, safe_source.text, notes_text,
-                                                  participants=participants, leader=leader,
-                                                  topic_hint=(topics.подсказка_протокола(self._topic(meeting))
-                                                              + _каркас_тем + _факты_блок),
-                                                  второй=getattr(self, "_второй_текст", ""),
-                                                  контроль=getattr(self, "_контроль_блок", ""),
-                                                  context=контекст)
-                    try:
-                        out = self._call(self.gen, budget, "protocol", sysm, user, meeting_id)
-                        sections = {k: str(v)[:20000] for k, v in _dict(out, "sections").items()
-                                    if k in self._skeleton(meeting)}
-                    except AnswerTruncated:
-                        # разделы не поместились в потолок ответа — протокол и задачи сохраняются без них
-                        cap = int(self.theme.get("llm.max_answer_tokens", 4096))
-                        sections = {s: None for s in self._skeleton(meeting)}   # None — раздел не собран
-                        self.cards.open(project_id, "technical", "Разделы протокола не собраны",
-                                        {"detail": f"ответ модели длиннее потолка {cap} токенов"}, meeting_id)
-                        limited = True
+                    _пакеты_тем = (_тс.пакеты(_реестр, 4)
+                                   if len(_реестр) >= 8 and len(_текст_модели) >= 15000 else [])
+                    if _пакеты_тем:
+                        # B (01.12.2026): длинная запись — генерация по пакетам 3–5 тем. Каждый вызов видит
+                        # только окна своих тем и обязан закрыть их; середины больше не «теряется в целом».
+                        _строки_модели = _текст_модели.splitlines()
+                        _части: dict[str, list[str]] = {s: [] for s in скелет_модели}
+                        _ошибок_пакетов = 0
+                        for _н, _пакет in enumerate(_пакеты_тем, 1):
+                            _окна = [w for _т in _пакет for w in (_т.get("windows") or [])]
+                            _фрагмент = "\n".join(
+                                "\n".join(_строки_модели[max(0, s - 1):po]) for s, po in _окна)
+                            _каркас_пакета = (
+                                f"### Реестр тем — часть {_н} из {len(_пакеты_тем)} (покрой каждую в этой части)\n"
+                                + _рт.краткий_список(_пакет) + "\n\n")
+                            sysm, user = self.pb.protocol(
+                                скелет_модели, _фрагмент, notes_text, participants=participants, leader=leader,
+                                topic_hint=(topics.подсказка_протокола(self._topic(meeting))
+                                            + _каркас_пакета + _факты_блок),
+                                второй=getattr(self, "_второй_текст", ""),
+                                контроль=getattr(self, "_контроль_блок", ""), context=контекст)
+                            try:
+                                out = self._call(self.gen, budget, f"protocol:{_н}", sysm, user, meeting_id)
+                                for k, v in _dict(out, "sections").items():
+                                    if k in _части and str(v or "").strip():
+                                        _части[k].append(str(v).strip()[:20000])
+                            except Exception as exc:  # noqa: BLE001 — один пакет не отменяет остальные
+                                _ошибок_пакетов += 1
+                                self.step_failed(project_id, meeting_id, f"Протокол, пакет тем {_н}", exc)
+                        sections = {k: ("\n\n".join(v) or None) for k, v in _части.items()}
+                        if _ошибок_пакетов:
+                            self.cards.open(project_id, "technical",
+                                            "Протокол собирался пакетами тем — часть не собрана",
+                                            {"пакетов": len(_пакеты_тем), "ошибок": _ошибок_пакетов,
+                                             "detail": "Непокрытые темы — в карточках покрытия; протокол сохранён."},
+                                            meeting_id)
+                    else:
+                        sysm, user = self.pb.protocol(скелет_модели, _текст_модели, notes_text,
+                                                      participants=participants, leader=leader,
+                                                      topic_hint=(topics.подсказка_протокола(self._topic(meeting))
+                                                                  + _каркас_тем + _факты_блок),
+                                                      второй=getattr(self, "_второй_текст", ""),
+                                                      контроль=getattr(self, "_контроль_блок", ""),
+                                                      context=контекст)
+                        try:
+                            out = self._call(self.gen, budget, "protocol", sysm, user, meeting_id)
+                            sections = {k: str(v)[:20000] for k, v in _dict(out, "sections").items()
+                                        if k in self._skeleton(meeting)}
+                        except AnswerTruncated:
+                            # разделы не поместились в потолок ответа — протокол и задачи сохраняются без них
+                            cap = int(self.theme.get("llm.max_answer_tokens", 4096))
+                            sections = {s: None for s in self._skeleton(meeting)}   # None — раздел не собран
+                            self.cards.open(project_id, "technical", "Разделы протокола не собраны",
+                                            {"detail": f"ответ модели длиннее потолка {cap} токенов"}, meeting_id)
+                            limited = True
 
                     # 3а. единицы встречи (решения, договорённости, вопросы, вехи) — по флагу темы
                     if self.theme.get("units.enabled"):
