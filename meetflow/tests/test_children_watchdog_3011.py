@@ -44,3 +44,45 @@ def test_тихий_ребёнок_не_трогается(tmp_path, monkeypatch
     monkeypatch.setattr(op, "_время_процесса", lambda pid: next(времена))
     снятые = op.вотчдог_детей(активные=set(), пауза=lambda s: None)
     assert снятые == [], "низкий CPU — не зависший"
+
+
+# --- 01.12.2026: корень «долгого source22» — вотчдог убивал легитимную диаризацию -------------------------
+def _чистые_активные():
+    op._АКТИВНЫЕ.clear()
+
+
+def test_активный_работник_выполнить_не_снимается(tmp_path, monkeypatch):
+    """35+ мин и высокая CPU, но его ждёт `выполнить` — не сирота (source22 убивался каждые ~35 мин)."""
+    _записи(tmp_path, monkeypatch, дни_назад=1.0)
+    времена = iter([100.0, 200.0])   # 20 ядер — заведомо «зависший» по старому критерию
+    monkeypatch.setattr(op, "_время_процесса", lambda pid: next(времена))
+    _чистые_активные()
+    op._пометить_активным(999)
+    try:
+        снятые = op.вотчдог_детей(активные=set(), пауза=lambda s: None)
+    finally:
+        _чистые_активные()
+    assert снятые == [], "работник текущего `выполнить` — легитимный, даже 35+ мин"
+
+
+def test_ребёнок_активной_сборки_не_снимается(tmp_path, monkeypatch):
+    """Тяжёлый ребёнок живого работника сборки: родитель в build_queue running — не сирота."""
+    файл = tmp_path / "heavy_children.json"
+    monkeypatch.setattr(op, "ФАЙЛ_ДЕТЕЙ", файл)
+    файл.write_text(json.dumps([{"pid": 999, "created": time.time() - 2 * 3600, "parent": 555}]),
+                    encoding="utf-8")
+    monkeypatch.setattr(op, "_жив", lambda pid: True)
+    monkeypatch.setattr(op, "_снять", lambda pid: None)
+    monkeypatch.setattr(op, "_время_процесса", lambda pid: 100.0)
+    снятые = op.вотчдог_детей(активные={555}, пауза=lambda s: None)
+    assert снятые == [], "родитель ещё работает — ребёнок легитимен"
+
+
+def test_осиротевший_высокий_cpu_снимается(tmp_path, monkeypatch):
+    """Нет active-записи и родителя в активных — настоящий зависший сирота снимается."""
+    _записи(tmp_path, monkeypatch, дни_назад=1.0)
+    времена = iter([100.0, 120.0])
+    monkeypatch.setattr(op, "_время_процесса", lambda pid: next(времена))
+    _чистые_активные()
+    снятые = op.вотчдог_детей(активные=set(), пауза=lambda s: None)
+    assert [з["pid"] for з in снятые] == [999]
