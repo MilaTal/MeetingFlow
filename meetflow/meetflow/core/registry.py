@@ -163,6 +163,20 @@ class CardQueue:
         повторяющийся сбой) — «двойной работы быть не должно» (16.09)."""
         body = json.dumps(payload or {}, ensure_ascii=False, sort_keys=True)
         with self.s.tx():
+            # 01.12.2026 (P0-1): «запись ждёт инструментов» — одна карточка на ФАЙЛ, а не на каждый проход.
+            # Текст ошибки меняется от прохода к проходу, поэтому прежнее сравнение по title+payload плодило
+            # 14 карточек на два файла. Здесь сверяем имя файла в payload и обновляем причину в той же карточке.
+            имя_файла = (payload or {}).get("file")
+            if kind in ("waiting_tools", "held_recording") and имя_файла:
+                same_file = self.s.q("SELECT id, payload FROM cards WHERE project_id IS ? AND meeting_id IS ? AND "
+                                     "kind=? AND status='open'", (project_id, meeting_id, kind))
+                for c in same_file:
+                    try:
+                        if json.loads(c["payload"] or "{}").get("file") == имя_файла:
+                            self.s.update("cards", c["id"], title=title, payload=payload or {})
+                            return c["id"]
+                    except (ValueError, TypeError):
+                        continue
             same = self.s.q("SELECT id, payload FROM cards WHERE project_id IS ? AND meeting_id IS ? AND kind=? "
                             "AND title=? AND status='open'", (project_id, meeting_id, kind, title))
             for c in same:

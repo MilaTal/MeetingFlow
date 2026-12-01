@@ -791,8 +791,15 @@ class IntakeService:
         выгрузка ВКС рядом с записью прикрепляется к встрече своей записи, а не к первой за день. Название — тема из
         имени файла (пункт 2 плана, 08.11.2026), само имя файла — отдельным полем.
         строгое=True (аудио): своя встреча на каждую запись, без склейки по дате (26.11)."""
-        rows = self.s.q("SELECT id FROM meetings WHERE project_id=? AND date=? AND deleted_at IS NULL ORDER BY id",
-                        (project_id, iso_date))
+        rows = self.s.q("SELECT id, file_name FROM meetings WHERE project_id=? AND date=? AND deleted_at IS NULL "
+                        "ORDER BY id", (project_id, iso_date))
+        if имя:
+            # 01.12.2026 (P0-1): повторный проход того же файла — ТА ЖЕ встреча, даже если в имени нет времени.
+            # Прежде строгое правило заводило новую встречу на каждый проход, а неудача ASR возвращала файл —
+            # получились 14 пустых встреч (id 36, 38–50). Идемпотентность по имени файла, затем по времени.
+            for r in rows:
+                if (r.get("file_name") or "") == имя:
+                    return r["id"]
         for r in rows:
             if self._по_времени(r["id"], имя, строгое=строгое):
                 return r["id"]

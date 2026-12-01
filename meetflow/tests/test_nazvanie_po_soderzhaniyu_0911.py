@@ -17,8 +17,8 @@ from meetflow.core.pipeline import MeetingPipeline
 ЗАПИСЬ = "[00:00:10] Орлова Анна: Петрова Анастасия, подготовьте регламент склада до пятницы."
 
 
-def _сборка(store, project, meeting, tmp_path, метка=None):
-    store.update("meetings", meeting, file_name="запись.m4a", label=метка)
+def _сборка(store, project, meeting, tmp_path, метка=None, файл="запись.m4a"):
+    store.update("meetings", meeting, file_name=файл, label=метка)
     p = MeetingPipeline(load_theme("it_product"), store, default_registry(), MockLLM(), MockLLM(),
                         journal_path=tmp_path / "j.jsonl")
     store.insert("sources", meeting_id=meeting, name="запись", kind="transcript", text=ЗАПИСЬ,
@@ -54,6 +54,12 @@ def test_бессмысленное_тест_становится_содержа
 def test_ручное_роснефть_смр_не_меняется(store, project, meeting, tmp_path):
     м = _сборка(store, project, meeting, tmp_path, метка="Роснефть СМР")
     assert м["label"] == "Роснефть СМР", "осмысленное ручное название не трогаем"
+
+
+def test_ручное_тест_без_файла_записи_не_меняется(store, project, meeting, tmp_path):
+    """01.12.2026: переименование — только у встречи приёма (есть file_name). Ручную «Тест» без файла не трогаем."""
+    м = _сборка(store, project, meeting, tmp_path, метка="Тест", файл=None)
+    assert м["label"] == "Тест", "ручное имя без файла записи не переписывается"
 
 
 def test_длинная_тема_обрезается_по_границе_слова():

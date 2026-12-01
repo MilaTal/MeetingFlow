@@ -2852,6 +2852,12 @@ class MeetingPipeline:
                             _ответ = self._call(self.gen, budget, "дополнение", _sys, _user, meeting_id)
                             _добавка = ((_ответ.get("protocol_md") if isinstance(_ответ, dict) else "") or "").strip()
                             if _добавка:
+                                # 01.12.2026 (P0-2): ответ «дополнения» проходит сито — короткие абзацы
+                                # «**Проект** – …», без таймкодов и без сырого транскрипта, с опорой в записи
+                                # (tekst_po_zapisi, как в ПЛ/ERP). Раньше 6025 знаков сырой записи попали в 53.
+                                from .dopolnenie_protokola import подготовить as _подготовить
+                                _добавка = _подготовить(_добавка, _источник)
+                            if _добавка:
                                 protocol_md = protocol_md.rstrip() + "\n\n" + _добавка
                 except Exception as exc:  # noqa: BLE001 — дополнение пропусков не должно ронять сохранённый протокол
                     self.step_failed(project_id, meeting_id, "Дополнение пропусков", exc)
