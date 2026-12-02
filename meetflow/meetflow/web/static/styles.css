@@ -573,10 +573,14 @@ label { font-size: 13px; color: var(--text-muted); display: block; margin-bottom
 /* План встречи (снимок стенда 22.10.2026, задание 23.10.2026): блок плана — `doc-content`, как у протокола, чтобы заголовки
    разделов были заголовками; заголовок документа («План встречи …») уже стоит заголовком страницы или панели — второй не показываем */
 .mt-text.doc-content > .doc-title, .mt-plan.doc-content > .doc-title { display: none; }
-.doc-protocol > .doc-heading {                            /* темы старых протоколов («1. Входной контроль…») */
-  background: #f3f2fb; color: #4b46a3; font-weight: 600; font-size: 15.5px;
-  border-left: 3px solid #6863bf; border-radius: 0 8px 8px 0; padding: 5px 12px; margin: 34px -12px 6px;   /* 34 = 23 + полстроки (владелец 13.10.26, Планёрка bf3543e) */
+.doc-protocol > .doc-heading {                            /* 02.12.2026: H2 детерминированно, чёрным, с воздухом */
+  background: none; color: #000; font-weight: 700; font-size: 17px;
+  border-left: 0; border-radius: 0; padding: 0; margin: 26px 0 10px;
 }
+.doc-protocol .doc-block {                                /* блок темы — обычный абзац, без плашки; пустая строка между */
+  margin: 0 0 14px 0; padding: 0; border-left: 0; background: none; border-radius: 0;
+}
+.doc-protocol .doc-block strong { color: #000; }
 .doc-protocol .doc-theme { border-left: 3px solid #6863bf; padding: 1px 0 1px 9px; margin: 0 0 12px -12px; }
 .doc-protocol .doc-theme-name {
   background: #f3f2fb; color: #4b46a3; font-weight: 600; border-radius: 6px; padding: 1px 8px; margin-right: 4px;

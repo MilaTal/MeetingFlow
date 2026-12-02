@@ -4401,9 +4401,10 @@ function renderDocHtml(md, опц) {
   // только на показе, текст в базе не переписываем (05.11.2026, проход администратора, находка 7). Заголовок, идущий в
   // одной строке с текстом («## Что сделано **Стеллажи:** …»), разделяем на заголовок и абзац — иначе они склеивались.
   md = String(md || "")
-    .replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]+(?=\*\*[^*\n]+?\*\*)/gm, "$1\n\n")
+    // 02.12.2026: заголовки #/## больше не стираются и не угадываются по длине — размечаются детерминированно
+    // (doc-title/doc-heading). Здесь только отделяем «## Раздел **Тема:** …» на заголовок и абзац.
+    .replace(/^([ \t]*#{1,6})[ \t]+(.+?)[ \t]+(?=\*\*[^*\n]+?\*\*)/gm, "$1 $2\n\n")
     .replace(/([^\n])[ \t]+#{1,6}[ \t]+(?=\S)/g, "$1\n\n")
-    .replace(/^[ \t]*#{1,6}[ \t]+/gm, "")
     // Цикл 2: «### Раздел 2 — …» приходил посреди строки, а «- пункты» — слитно через точку: выносим на отдельные строки
     .replace(/([.;:])[ \t]+-[ \t]+(?=[А-ЯЁA-Z«"])/g, "$1\n- ");
   const lines = String(md || "").split("\n");
@@ -4484,6 +4485,23 @@ function renderDocHtml(md, опц) {
       continue;
     }
 
+    // 02.12.2026: разметка заголовков детерминированная — #/## из базы, без эвристики «похоже на заголовок».
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      flushPara(paraBuf); paraBuf = [];
+      const level = headingMatch[1].length;
+      const text = headingMatch[2].trim();
+      if (level === 1) {
+        html += `<div class="doc-title"${атр(trimmed, "")}>${esc(text)}</div>`;
+      } else {
+        if (text === "Реестр задач" && !regOpen) { html += `<section class="doc-reg">`; regOpen = true; }
+        html += `<div class="doc-heading"${атр(trimmed, "")}>${esc(text)}</div>`;
+      }
+      isFirst = false;
+      i++;
+      continue;
+    }
+    
     if (_isDocTableLine(lines[i])) {
       flushPara(paraBuf); paraBuf = [];
       const rows = [];

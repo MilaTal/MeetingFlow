@@ -2710,6 +2710,21 @@ class MeetingPipeline:
                     self._operativnye_po_sekretaryu(project_id, notes)
                 if участники_кодом:
                     rep.participants = f"участники кодом: {len(участники_кодом)} по голосам и «Команде»"
+                # 02.12.2026 (замечание владелицы по 53): структурный контракт — один блок на тему реестра,
+                # метки по смыслу раздела, без пустых «Предмет»-блоков и сырого транскрипта. Постпроцессор
+                # детерминированный; нарушения видны карточкой, а не молчаливой публикацией.
+                from . import protocol_structure as _пс
+                sections, _структ = _пс.починить(sections, _реестр, скелет_модели)
+                _пров = _пс.проверить(sections, _реестр, скелет_модели)
+                self._структура_отчёт = {**_структ, **_пров}
+                logger.info("Структура протокола (встреча id=%s): блоков %s при темах %s, «Предмет» %s, "
+                            "коротких %s, средняя длина %s",
+                            meeting_id, _пров.get("blocks"), _пров.get("themes"), _пров.get("predmet"),
+                            _пров.get("short"), _пров.get("avg_chars"))
+                if _пров.get("issues"):
+                    self.cards.open(project_id, "technical",
+                                    "Структура протокола: " + "; ".join(_пров["issues"])[:180],
+                                    {**_структ, **_пров}, meeting_id)
                 protocol_md = self._render_protocol(meeting, sections, added, closings, srcs, removals,
                                                     record=safe_source.text + ("\n" + notes_text if notes_text else ""),
                                                     people=[p.full_name for p in team.people], rep=rep,
