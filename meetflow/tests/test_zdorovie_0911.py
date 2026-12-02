@@ -86,3 +86,39 @@ def test_расхождение_команды_видно():
     всего, текст = м.строка_команды({1: {"дописать": ["Иванов Пётр Сергеевич"], "добавить": []},
                                       6: {"дописать": [], "добавить": ["Сидоров Пётр Иванович"]}})
     assert всего == 2 and "расхождений 2" in текст and "sync_komandy.py --apply" in текст
+
+
+def test_health_не_ждёт_замок_store(tmp_path):
+    """02.12.2026: сборка держит общий замок store — /health обязан ответить сразу «заняты», а не ждать.
+
+    Живой случай: сохранение крупного протокола на SMB держало замок, /health не отвечал 10–30 с (иногда 3 мин),
+    портал с таймаутом 8 с показывал «MeetFlow недоступен»."""
+    import threading
+    import time
+    from fastapi.testclient import TestClient
+    from meetflow.web.app import create_app
+
+    app = create_app("erp_rollout", str(tmp_path / "t.db"), str(tmp_path / "j.jsonl"), watch=False)
+    c = TestClient(app)
+    store = app.state.store
+    держит = threading.Event()
+
+    def сборка_держит_замок():
+        with store._lock:
+            держит.set()
+            time.sleep(1.5)
+
+    поток = threading.Thread(target=сборка_держит_замок)
+    поток.start()
+    try:
+        assert держит.wait(1.0)
+        начало = time.monotonic()
+        r = c.get("/health")
+        прошло = time.monotonic() - начало
+    finally:
+        поток.join(3)
+    assert r.status_code == 200
+    данные = r.json()
+    assert данные["ok"] is True and данные["busy"] is True
+    assert "store занят" in (данные["busy_что"] or {}).get("что", ""), данные["busy_что"]
+    assert прошло < 1.0, f"/health ждал замок store {прошло:.2f} с"

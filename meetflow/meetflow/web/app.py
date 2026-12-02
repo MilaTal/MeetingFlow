@@ -582,6 +582,17 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
             return {"ok": True, "theme": theme.id, "busy": True,
                     "busy_что": {"что": "база занята сборкой или записью"},
                     "started_at": _ЗАПУСК.isoformat(timespec="seconds")}
+        if not _store_free():
+            # 02.12.2026: замок store занят сборкой (в т.ч. между транзакциями) — не ждём его. Отвечаем сразу:
+            # живы, заняты; числа очереди и голосов читаем своим соединением.
+            ожидают, состояние = _голоса_кэш()
+            running, queued = _очередь_счётчики()
+            return {"ok": True, "theme": theme.id, "busy": True,
+                    "busy_что": {"что": "сборка или запись (store занят)"},
+                    "голоса_ожидают": ожидают, "голоса_состояние": состояние,
+                    "очередь": {"asr": {"идёт": False, "ждут_распознавания": 0},
+                                "сборка": {"running": running, "queued": queued}, "кто_кого_ждёт": ""},
+                    "started_at": _ЗАПУСК.isoformat(timespec="seconds")}
         что = _busy(intake)
         # Второй этап — голоса длинных записей (12.11.2026): пока идёт разделение по голосам, сервер тоже не
         # перезапускать; в очереди видно, сколько записей ждёт.
@@ -604,16 +615,54 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
         conn = getattr(_health_local, "conn", None)
         if conn is None:
             conn = sqlite3.connect(store.path, timeout=0.7, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=700")
             _health_local.conn = conn
         return conn
+
+    def _health_q(sql: str, args: tuple = ()) -> list[dict]:
+        """Чтение для /health своим соединением, МИМО замка store (02.12.2026).
+
+        Раньше /health после быстрой проверки базы шёл в `store.q`, а тот берёт общий RLock: пока сборка держала
+        замок (в том числе между транзакциями), проверка стояла 10–30 с, а при сохранении крупного протокола —
+        до 3 минут. Портал с таймаутом 8 с показывал «MeetFlow недоступен». Теперь проверка не ждёт замка:
+        не прочиталось за 0,7 с — отдаём то, что уже знаем, и говорим «заняты»."""
+        try:
+            return [dict(r) for r in _health_conn().execute(sql, args).fetchall()]
+        except Exception:  # noqa: BLE001 — занята/недоступна: health отвечает без этих чисел
+            return []
+
+    def _store_free(ждать: float = 0.05) -> bool:
+        """Свободен ли общий замок store. Ждём не дольше 50 мс: /health не должен стоять за сборкой.
+
+        Проверка `store.q` берёт тот же RLock, что и запись; если замок занят — health отвечает «заняты» сразу,
+        а не через 10–30 секунд."""
+        lock = getattr(store, "_lock", None)
+        if lock is None:
+            return True
+        if lock.acquire(timeout=ждать):
+            lock.release()
+            return True
+        return False
+
+    def _очередь_счётчики() -> tuple[int, int]:
+        """Сколько сборок идёт и ждёт — своим соединением health, без замка store."""
+        строки = _health_q("SELECT status, COUNT(*) AS n FROM build_queue "
+                           "WHERE status IN ('queued','running') GROUP BY status")
+        running = next((int(r["n"]) for r in строки if r["status"] == "running"), 0)
+        queued = next((int(r["n"]) for r in строки if r["status"] == "queued"), 0)
+        return running, queued
 
     def _голоса_кэш() -> tuple[int, str]:
         сейчас = time.monotonic()
         with _голоса_кэш_замок:
             if сейчас - float(_голоса_кэш_данные["at"]) < 5.0:
                 return int(_голоса_кэш_данные["ожидают"]), str(_голоса_кэш_данные["состояние"])
-        ожидают = golosa.ожидают()
+        строки = _health_q("SELECT COUNT(*) AS n FROM sources WHERE removed_at IS NULL AND voice_state LIKE 'ждут%'")
+        if not строки:
+            with _голоса_кэш_замок:      # база занята — отдаём прошлое число, не ждём замка store
+                return int(_голоса_кэш_данные["ожидают"]), str(_голоса_кэш_данные["состояние"])
+        ожидают = int(строки[0]["n"] or 0)
         состояние = golosa.состояние
         with _голоса_кэш_замок:
             _голоса_кэш_данные.update(at=сейчас, ожидают=ожидают, состояние=состояние)
@@ -639,7 +688,7 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
 
     def _busy(intake_service) -> dict:
         """Что сейчас идёт: проход папки-приёмника с подшагом и временем либо сборка в очереди."""
-        for проект in store.q("SELECT project_id FROM settings WHERE key='watch_folder' AND value != 'null'"):
+        for проект in _health_q("SELECT project_id FROM settings WHERE key='watch_folder' AND value != 'null'"):
             pid = проект["project_id"]
             try:
                 st = intake_service.state(pid)
@@ -653,7 +702,7 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
                     "секунд": st.get("step_seconds"), "подшаг": подшаг.get("подшаг") or "",
                     "подшаг_секунд": подшаг.get("секунд"), "прогноз_сек": подшаг.get("прогноз_сек"),
                     "завис": bool(st.get("stalled"))}
-        идёт = store.q("SELECT meeting_id, started_at FROM build_queue WHERE status='running' ORDER BY id")
+        идёт = _health_q("SELECT meeting_id, started_at FROM build_queue WHERE status='running' ORDER BY id")
         if идёт:
             return {"что": "сборка протокола", "meeting_id": идёт[0]["meeting_id"],
                     "с": идёт[0]["started_at"]}
@@ -663,16 +712,14 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
         """P0-4 (30.11): глубина очереди по стадиям — ASR (распознавание записей приёмника) и сборка протокола
         (build_queue) — плюс «кто кого ждёт». Нужна для монитора и чтобы видеть перекос стадий на глаз."""
         asr_ждут, asr_идёт = 0, False
-        for проект in store.q("SELECT project_id FROM settings WHERE key='watch_folder' AND value != 'null'"):
+        for проект in _health_q("SELECT project_id FROM settings WHERE key='watch_folder' AND value != 'null'"):
             try:
                 st = intake_service.state(проект["project_id"])
             except Exception:  # noqa: BLE001 — /health не должен падать из-за приёмника
                 continue
             asr_ждут += int(st.get("files_waiting") or 0)
             asr_идёт = asr_идёт or bool(st.get("scan_in_progress"))
-        гр = store.q("SELECT status, COUNT(*) AS n FROM build_queue WHERE status IN ('queued','running') GROUP BY status")
-        running = next((r["n"] for r in гр if r["status"] == "running"), 0)
-        queued = next((r["n"] for r in гр if r["status"] == "queued"), 0)
+        running, queued = _очередь_счётчики()
         ждёт = ""
         if queued and asr_идёт:
             ждёт = "сборка ждёт распознавания"
