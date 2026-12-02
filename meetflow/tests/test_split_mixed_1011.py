@@ -25,9 +25,15 @@ def _base(size=32):
 
 
 def _near(base, salt, size=32):
-    """Вектор «того же голоса»: основа плюс небольшой разброс, свой у каждого окна."""
+    """Вектор «того же голоса»: основа плюс небольшой разброс, свой у каждого окна.
+
+    02.12.2026: разброс не должен затирать саму основу — у второй основы единица в индексе 1, и старый цикл
+    с range(1, size) превращал «второй голос» в чистый шум. Пропускаем ненулевые координаты основы.
+    """
     vector = list(base)
-    for i in range(1, size):
+    for i in range(size):
+        if vector[i]:
+            continue
         vector[i] = 0.02 * (((i * 7 + salt * 13) % 5) - 2)
     return _norm(vector)
 
@@ -101,3 +107,23 @@ def test_variant_with_more_confirmed_names_is_chosen():
 
     assert report and report[0]["groups"] == 3
     assert len({s["speaker"] for s in samples}) == 3
+
+
+def test_similar_voices_are_split_by_structure_not_only_coherence():
+    """02.12.2026, встреча 53: два похожих голоса (центры ~0,8) дают медиану метки 0,515 — старый порог 0,5
+    не пускал деление, хотя внутри 72 окна Тальяновой и 33 окна Власовой. Деление — по плотности подгрупп."""
+    size = 32
+    one = [0.0] * size
+    one[0] = 1.0
+    two = [0.0] * size
+    two[0], two[2] = 0.8, 0.6          # косинус с one = 0.8
+    samples = ([_sample("Говорящий 1", i * 10.0, _near(one, i)) for i in range(12)]
+               + [_sample("Говорящий 1", 200.0 + i * 10.0, _near(two, i)) for i in range(8)])
+    segments = [{"speaker": s["speaker"], "start": s["start"], "end": s["end"]} for s in samples]
+    было = voice_base._медиана_близости([_norm(s["embedding"]) for s in samples])
+    assert было > voice_base.MIXED_COHERENCE, "похожие голоса дают высокую медиану — старый порог не сработал бы"
+
+    samples, segments, report = voice_base.split_mixed(samples, segments)
+
+    assert report and report[0]["label"] == "Говорящий 1" and report[0]["groups"] == 2
+    assert len({s["speaker"] for s in samples}) == 2
