@@ -63,6 +63,8 @@ def test_активный_работник_выполнить_не_снимае�
     finally:
         _чистые_активные()
     assert снятые == [], "работник текущего `выполнить` — легитимный, даже 35+ мин"
+    журнал = (tmp_path / "children_watchdog.log").read_text(encoding="utf-8")
+    assert "активный, пропущен pid=999" in журнал, журнал
 
 
 def test_ребёнок_активной_сборки_не_снимается(tmp_path, monkeypatch):
@@ -76,6 +78,8 @@ def test_ребёнок_активной_сборки_не_снимается(tm
     monkeypatch.setattr(op, "_время_процесса", lambda pid: 100.0)
     снятые = op.вотчдог_детей(активные={555}, пауза=lambda s: None)
     assert снятые == [], "родитель ещё работает — ребёнок легитимен"
+    журнал = (tmp_path / "children_watchdog.log").read_text(encoding="utf-8")
+    assert "активный (родитель в сборке), пропущен pid=999" in журнал, журнал
 
 
 def test_осиротевший_высокий_cpu_снимается(tmp_path, monkeypatch):

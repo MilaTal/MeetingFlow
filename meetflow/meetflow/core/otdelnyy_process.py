@@ -114,6 +114,15 @@ def _снять(pid: int) -> None:
         ctypes.windll.kernel32.CloseHandle(h)
 
 
+def _в_журнал(текст: str) -> None:
+    """Строка в `children_watchdog.log`: и снятия, и пропуски активных — наблюдаемость (слово владелицы 01.12)."""
+    try:
+        with open(ФАЙЛ_ДЕТЕЙ.with_name("children_watchdog.log"), "a", encoding="utf-8") as lf:
+            lf.write(f"{datetime.now().isoformat(timespec='seconds')} {текст}\n")
+    except OSError:
+        pass
+
+
 def _запомнить(работники) -> None:
     записи = [{"pid": p.pid, "created": _создан(p.pid), "parent": os.getpid()}
               for p in работники if getattr(p, "pid", None)]
@@ -188,13 +197,20 @@ def вотчдог_детей(активные: set[int] | None = None, *, min_�
     сейчас = time.time()
     for з in записи if isinstance(записи, list) else []:
         pid = int(з.get("pid") or 0)
-        if not pid or not _жив(pid) or pid in активные:
+        if not pid or not _жив(pid):
+            continue
+        создан = з.get("created")
+        возраст = (сейчас - float(создан)) if создан else None
+        if pid in активные:
+            # Наблюдаемость (слово владелицы 01.12): активный работник не снимается, но факт пропуска виден.
+            if возраст is not None and возраст >= min_возраст_с:
+                _в_журнал(f"активный, пропущен pid={pid} возраст={round(возраст)}с")
             continue
         родитель = int(з.get("parent") or 0)
         if родитель and родитель != os.getpid() and родитель in активные:
+            if возраст is not None and возраст >= min_возраст_с:
+                _в_журнал(f"активный (родитель в сборке), пропущен pid={pid} возраст={round(возраст)}с")
             continue   # ребёнок живой сборки: родитель ещё ждёт его, это не сирота
-        создан = з.get("created")
-        возраст = (сейчас - float(создан)) if создан else None
         if возраст is not None and возраст < min_возраст_с:
             continue
         t1 = _время_процесса(pid)
@@ -209,12 +225,8 @@ def вотчдог_детей(активные: set[int] | None = None, *, min_�
             _снять(pid)
             снятые.append({"pid": pid, "возраст_с": round(возраст) if возраст else None,
                            "cpu_ядра": round(дельта, 2)})
-            try:
-                with open(ФАЙЛ_ДЕТЕЙ.with_name("children_watchdog.log"), "a", encoding="utf-8") as lf:
-                    lf.write(f"{datetime.now().isoformat(timespec='seconds')} снят зависший ребёнок pid={pid} "
-                             f"cpu={дельта:.2f}ядра возраст={round(возраст) if возраст else '?'}с\n")
-            except OSError:
-                pass
+            _в_журнал(f"снят зависший ребёнок pid={pid} cpu={дельта:.2f}ядра "
+                      f"возраст={round(возраст) if возраст else '?'}с")
     return снятые
 
 
