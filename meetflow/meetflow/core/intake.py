@@ -72,7 +72,10 @@ def _ждать_сборку(q, rid: int) -> dict:
 # не слились в одну. Нет времени в именах — прикрепляется как прежде.
 ПОРОГ_ВРЕМЕНИ_МИН = int(os.environ.get("MEETFLOW_INTAKE_TIME_GAP_MIN", "180"))
 
-_ДАТА_В_ИМЕНИ = re.compile(r"\d{1,2}[.\-]\d{1,2}[.\-]\d{2,4}|\d{4}-\d{2}-\d{2}")
+# 02.12.2026 (склейка двух записей 02.12, встреча 54): дефисная форма даты — ТОЛЬКО с 4-значным годом,
+# иначе «11-03-17» (ЧЧ-ММ-СС) принималось за дату и вырезалось до поиска времени → время_из_имени=None.
+# Точечная форма допускает 2-значный год («06.11.26»), ISO — как прежде.
+_ДАТА_В_ИМЕНИ = re.compile(r"\d{1,2}\.\d{1,2}\.\d{2,4}|\d{4}-\d{2}-\d{2}|\d{1,2}-\d{1,2}-\d{4}")
 _ВРЕМЯ_В_ИМЕНИ = re.compile(r"(?<!\d)(\d{1,2})[-_.: ](\d{2})(?:[-_.: ](\d{2}))?(?!\d)")
 
 
@@ -464,8 +467,24 @@ class IntakeService:
                 медиа_ждут.append((_fut, item, mid, проект_приёма, чей, перенесены.get(item.digest), цель))
                 continue
             data = None if is_media else item.path.read_bytes()
-            res = self.pipe.ingest(проект_приёма, mid, item.path.name, data, path=item.path if is_media else None,
-                                   голоса_потом=голоса_потом)
+            try:
+                res = self.pipe.ingest(проект_приёма, mid, item.path.name, data, path=item.path if is_media else None,
+                                       голоса_потом=голоса_потом)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                # 02.12.2026 (сбой прохода 16:43, JSONDecodeError): битый файл НЕ роняет проход и не прерывает скан
+                # проекта — карточка «битый файл», файл в «остановлено», остальные файлы обрабатываются дальше.
+                moved = перенесены.get(item.digest)
+                try:
+                    to = self._intakes[project_id].stopped(moved) if (moved and project_id in self._intakes) else moved
+                except Exception:  # noqa: BLE001 — перенос в «остановлено» best-effort
+                    to = moved
+                self.pipe.cards.open(project_id, "technical", f"Битый файл пропущен: {item.path.name}",
+                                     {"file": str(to or item.path.name),
+                                      "detail": f"{type(exc).__name__}: {str(exc)[:300]}",
+                                      "что_делать": "файл в «остановлено»; исправьте и положите в приёмник снова"})
+                fi.known.add(item.digest)        # битый файл не перебирать на каждом проходе
+                result.setdefault("rejected", []).append(item.path.name)
+                continue
             _учесть(item, res, mid, проект_приёма, чей, перенесены.get(item.digest), цель)
         # P0-1: собрать результаты параллельного ASR (учёт последовательно — fi/перенесены/result не гоняются)
         if медиа_ждут:
@@ -819,7 +838,12 @@ class IntakeService:
         времена = [t for t in (время_из_имени(s["name"]) for s in
                                self.s.q("SELECT name FROM sources WHERE meeting_id=? AND removed_at IS NULL", (mid,)))
                    if t is not None]
-        return not времена or min(abs(mine - t) for t in времена) <= ПОРОГ_ВРЕМЕНИ_МИН
+        if not времена:
+            # 02.12.2026 (встреча 54): строгое аудио при пустых временах источников — НЕ прикрепляем, своя встреча.
+            # Прежде `not времена` → True даже для аудио: второй файл дня (15:02) склеился с первым, у которого
+            # время не распарсилось (11-03-17 съедалось регуляркой даты). Для нестрогих (транскрипт/ВКС) — как прежде.
+            return not строгое
+        return min(abs(mine - t) for t in времена) <= ПОРОГ_ВРЕМЕНИ_МИН
 
 
     def state(self, project_id: int) -> dict[str, Any]:
