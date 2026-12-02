@@ -36,12 +36,22 @@ def _norm(name: str) -> str:
 
 
 def in_team_factory(team: list[str] | None):
-    """Функция «ФИО базы → ФИО „Команды“»: точное совпадение или единственный ключ сравнения."""
+    """Функция «ФИО базы → ФИО „Команды“»: точное совпадение, тот же ключ или краткое↔полное ФИО.
+
+    02.12.2026 (встреча 53): в общей базе человек записан кратко («Савельева Анастасия»), а в «Команде» —
+    полно («Савельева Анастасия Андреевна»). Точное сравнение ломалось на отчестве, и уверенно узнанный голос
+    (cos 0.701, gap 0.157) превращался в подсказку «человека нет в Команде». Теперь сравниваем первые два слова
+    (фамилия + имя): если в «Команде» ровно один такой человек — это он; при двух и более (однофамильцы/тёзки)
+    не угадываем. Порог 0.65/0.10 не меняется."""
     names = [n for n in (team or []) if (n or "").strip()]
     exact = {n: n for n in names}
     by_key: dict[str, list[str]] = {}
+    by_fio: dict[tuple[str, str], list[str]] = {}
     for n in names:
         by_key.setdefault(_norm(n), []).append(n)
+        части = _norm(n).split()
+        if len(части) >= 2:
+            by_fio.setdefault((части[0], части[1]), []).append(n)
 
     def find(name: str) -> str | None:
         if not name:
@@ -49,7 +59,14 @@ def in_team_factory(team: list[str] | None):
         if name in exact:
             return exact[name]
         found = by_key.get(_norm(name)) or []
-        return found[0] if len(found) == 1 else None
+        if len(found) == 1:
+            return found[0]
+        части = _norm(name).split()
+        if len(части) >= 2:
+            такие = by_fio.get((части[0], части[1])) or []
+            if len(такие) == 1:
+                return такие[0]
+        return None
 
     return find
 
