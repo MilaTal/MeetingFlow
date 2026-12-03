@@ -68,23 +68,32 @@ def _дайджест(реестр: list[dict] | None, источник: str) ->
     return (источник or "")[:ПРЕДЕЛ_ДИДЖЕСТА]
 
 
+def первый_json(текст: str) -> str:
+    """Первый корректный JSON-объект из ответа модели (бывает текст вокруг или два объекта подряд)."""
+    t = str(текст or "")
+    for i, ch in enumerate(t):
+        if ch != "{":
+            continue
+        try:
+            d, конец = json.JSONDecoder().raw_decode(t[i:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(d, dict):
+            return t[i:i + конец]
+    return t
+
+
 def _разобрать(ответ) -> dict | None:
     if isinstance(ответ, dict):
         return ответ
-    текст = str(ответ or "").strip()
-    if not текст:
+    текст = первый_json(str(ответ or "").strip())
+    if not текст.strip():
         return None
     try:
-        return json.loads(текст)
+        d = json.loads(текст)
     except json.JSONDecodeError:
-        m = re.search(r"\{.*\}", текст, re.S)
-        if not m:
-            return None
-        try:
-            d = json.loads(m.group(0))
-        except json.JSONDecodeError:
-            return None
-        return d if isinstance(d, dict) else None
+        return None
+    return d if isinstance(d, dict) else None
 
 
 def проверить(*, встреча: int, источник: str, протокол: str, реестр: list[dict] | None = None,

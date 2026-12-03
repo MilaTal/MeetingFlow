@@ -2989,7 +2989,7 @@ class MeetingPipeline:
                     from ..connectors.llm_routes import PointLLM as _PointLLM
                     _glm_имя, _glm_ep = _glm.точка_glm()
                     if _glm_ep:
-                        _glm_эп = {**_glm_ep, "max_tokens": 8000, "timeout_sec": 600}
+                        _glm_эп = {**_glm_ep, "max_tokens": 8000, "timeout_sec": 600, "reasoning": "none"}
                         _glm_точка = _PointLLM(_glm_имя, _glm_эп)
                         _glm_реестр = None
                         try:
@@ -3009,7 +3009,8 @@ class MeetingPipeline:
 
                         protocol_md, _glm_стат = _glm.проверить(
                             встреча=meeting_id, источник=_источник, протокол=protocol_md, реестр=_glm_реестр,
-                            вызвать=lambda s, u: self._call(_glm_точка, budget, "glm_проверка", s, u, meeting_id),
+                            вызвать=lambda s, u: self._call(_glm_точка, budget, "glm_проверка", s, u, meeting_id,
+                                                            fix_json=_glm.первый_json),
                             завести_карточку=_glm_карточка, модель=_glm_эп.get("model") or _glm_имя)
                         _glm_строка = _glm.строка(_glm_стат)
                         if _glm_строка:
