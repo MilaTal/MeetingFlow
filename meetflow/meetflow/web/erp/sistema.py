@@ -151,6 +151,44 @@ class VoiceDecision(InModel):
     kandidat: str = Field(default="", max_length=200)
 
 
+def _длительность_ру(сек) -> str:
+    """«47 с», «12 мин 05 с», «1 ч 03 мин»; нет замера — пустая строка (экран пишет «нет замера»)."""
+    if сек is None:
+        return ""
+    сек = int(round(float(сек)))
+    if сек < 60:
+        return f"{сек} с"
+    if сек < 3600:
+        return f"{сек // 60} мин {сек % 60:02d} с"
+    return f"{сек // 3600} ч {сек % 3600 // 60:02d} мин"
+
+
+def _скорость_строки(recent, даты: dict | None = None, сколько: int = 8) -> list[dict]:
+    """«Скорость распознавания» из журнала MeetFlow (`asr_journal`: file, meeting_id, media_seconds,
+    asr_seconds, diarization_seconds, ts). Прежде блок был пустым на всех записях (speed: []), хотя
+    журнал ведётся, — зеркало показателя Планёрки (п. 6 замечаний владелицы 21.10.2026)."""
+    даты = даты or {}
+    строки = []
+    for x in reversed((recent or [])[-сколько:]):
+        media, asr, diar = x.get("media_seconds"), x.get("asr_seconds"), x.get("diarization_seconds")
+        всего = int((asr or 0) + (diar or 0)) if (asr is not None or diar is not None) else None
+        ts = str(x.get("ts") or "")
+        try:
+            готово = datetime.fromisoformat(ts).strftime("%d.%m.%Y %H:%M")
+        except ValueError:
+            готово = ts
+        mid = x.get("meeting_id")
+        строки.append({
+            "meeting": даты.get(mid) or (f"встреча {mid}" if mid else "—"),
+            "file": x.get("file") or "запись",
+            "media": _длительность_ру(media), "asr": _длительность_ру(asr), "voices": _длительность_ру(diar),
+            "total": _длительность_ру(всего),
+            "share": round(всего / media, 2) if всего and media else None,
+            "finished_msk": готово, "resumed": False,
+            "media_seconds": media, "asr_seconds": asr, "voices_seconds": diar, "total_seconds": всего})
+    return строки
+
+
 def mount(r: APIRouter, ctx: Ctx) -> None:
     store, pipe, intake, accounts, backups = ctx.store, ctx.pipe, ctx.intake, ctx.accounts, ctx.backups
     probe = {"at": 0.0, "rows": []}
@@ -390,11 +428,20 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
         except Exception:  # noqa: BLE001
             recent = []
         last = []
+        даты: dict = {}
         for x in reversed(recent or []):
-            m = store.get("meetings", x.get("meeting_id") or 0) or {}
-            last.append({"meeting": ru_date(m.get("date")) or "—", "lines": x.get("lines") or x.get("replicas") or 0,
-                         "device": x.get("device") or "", "finished_at": x.get("at") or x.get("ts"),
-                         "voice_text": x.get("voice_text") or (f"говорящих {x.get('speakers')}" if x.get("speakers") else "")})
+            mid = x.get("meeting_id") or 0
+            m = store.get("meetings", mid) or {}
+            дата = ru_date(m.get("date"))
+            if mid and дата:
+                даты[mid] = дата
+            отпечатки = [f"отпечатков {x['voice_samples']}" if x.get("voice_samples") is not None else "",
+                         f"с подсказкой имени {x['voice_hinted']}" if x.get("voice_hinted") is not None else ""]
+            last.append({"meeting": дата or "—",
+                         "lines": x.get("signed_lines") or x.get("lines") or x.get("replicas") or 0,
+                         "device": x.get("device") or "", "finished_at": x.get("ts") or x.get("at"),
+                         "voice_text": x.get("voice_text") or (", ".join(y for y in отпечатки if y)
+                                                               or (f"говорящих {x.get('speakers')}" if x.get("speakers") else ""))})
         tasks_by_status = {x["status"]: x["n"] for x in store.q("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status")}
         db_path = Path(store.path) if store.path != ":memory:" else None
         bfiles = []
@@ -433,7 +480,7 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
             # «Проверить связь»: когда опрашивали и что ответили точки (кнопка и фон пишут сюда же)
             "probe": {"at": probe.get("at") or 0, "rows": probe.get("rows") or [], "error": probe.get("error") or ""},
             "recognition": {"stages": [], "running": False, "waiting": 0, "last": last, "записи": [], "history": [],
-                            "speed": [], "reference_share": {"видеокарта": 0.5}},
+                            "speed": _скорость_строки(recent, даты), "reference_share": {"видеокарта": 0.5}},
             "queues": {"conflicts_norm": {"open": n_open, "norm": 15, "over": n_open > 15,
                                           "by_kind": {x["kind"]: x["n"] for x in cards_open}},
                        "superadmins": roles.get("super_admin", 0),
@@ -761,8 +808,9 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
             recent = asr_journal.read_recent(pipe.asr_journal_path, 1)
         except Exception:  # noqa: BLE001
             recent = []
-        return {"configured": True, "path": path, "samples": vb.get("samples", 0), "claimed": 0,
+        return {"configured": True, "path": path, "samples": vb.get("samples", 0), "claimed": None,
                 "linked": vb.get("samples_linked", 0), "people": people, "pending": [],
+                "pending_count": vb.get("people_waiting", 0),
                 "recordings": [{"project": x["project"], "ref": x["ref"], "samples": x["samples"],
                                 "minutes": round((x.get("seconds") or 0) / 60, 1), "when": x.get("last")}
                                for x in vb.get("recordings") or []],
