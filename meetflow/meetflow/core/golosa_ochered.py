@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import threading
 import time
@@ -192,6 +193,12 @@ class GolosaOchered:
         try:
             self.pipe._voice_step(project_id, mid, путь, doc, row.get("name") or "")
             причина = str(doc.meta.get("voice_error") or "")
+            # 03.12.2026 (зеркало ПЛ 68): один раз на digest текста — повторный разбор с теми же именами
+            # пересборку не ставит. Digest хранится в meta источника и пишется ниже вместе с текстом.
+            дайджест = hashlib.sha256((doc.text or "").encode("utf-8")).hexdigest()[:32]
+            повтор_текста = doc.meta.get("voice_text_digest") == дайджест
+            if not причина:
+                doc.meta["voice_text_digest"] = дайджест
             if причина:
                 _запланировать_повтор(doc.meta)
                 self.s.update("sources", sid, text=doc.text, voice_state=("сбой: " + причина[:300]),
@@ -206,7 +213,7 @@ class GolosaOchered:
                 self.s.update("sources", sid, text=doc.text, voice_state="готово",
                               meta=json.dumps(doc.meta, ensure_ascii=False))
             разобралось = not причина
-            if not причина and doc.meta.get("signed_lines"):
+            if not причина and doc.meta.get("signed_lines") and not повтор_текста:
                 # протокол собран без голосов — пересобираем, чтобы подписи говорящих попали в документ
                 q = getattr(self.pipe, "queue", None)
                 if q:
