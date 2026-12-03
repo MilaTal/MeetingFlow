@@ -2989,7 +2989,7 @@ class MeetingPipeline:
                     from ..connectors.llm_routes import PointLLM as _PointLLM
                     _glm_имя, _glm_ep = _glm.точка_glm()
                     if _glm_ep:
-                        _glm_эп = {**_glm_ep, "max_tokens": 8000, "timeout_sec": 600, "reasoning": "none"}
+                        _glm_эп = {**_glm_ep, "max_tokens": 16000, "timeout_sec": 600, "reasoning": "none"}
                         _glm_точка = _PointLLM(_glm_имя, _glm_эп)
                         _glm_реестр = None
                         try:
