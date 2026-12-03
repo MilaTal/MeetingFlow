@@ -3100,9 +3100,9 @@ class MeetingPipeline:
                 # Значимые факты (E5, 25.11.2026; близнец Планёрки `fakty_protokola`): суммы, проценты оплаты и
                 # количества из источника против протокола. Потерянные — карточкой «Разбора» (fact_loss) и строкой в
                 # примечании сборки; текст протокола не меняется. Сбой сверки сохранение не роняет (как паспорт протокола).
+                источник_фактов = source.text + ("\n" + notes_text if notes_text else "")
                 try:
                     from . import fakty_protokola
-                    источник_фактов = source.text + ("\n" + notes_text if notes_text else "")
                     потерянные_факты = fakty_protokola.потерянные(источник_фактов, protocol_md)
                     if потерянные_факты:
                         показы = [ф["показ"] for ф in потерянные_факты]
@@ -3117,6 +3117,44 @@ class MeetingPipeline:
                         self.s.update("meetings", meeting_id, build_note=_примечание)
                 except Exception as exc:  # noqa: BLE001 — сверка фактов не должна ронять сохранённый протокол
                     self.step_failed(project_id, meeting_id, "Сверка фактов", exc)
+                # Факты без опоры (P1-2, 04.12.2026; зеркало Планёрки `fakty_protokola.карточки`): число/сумма
+                # протокола, которых нет ни в источнике, ни в прежних протоколах. Прежде MF проверял только
+                # потерю фактов, а «лишние» проходили молча — это и есть фабрикация. Карточка + строка в build_note.
+                try:
+                    from . import fakty_protokola
+                    источник_опоры = source.text + ("\n" + notes_text if notes_text else "")
+                    лишние_факты = fakty_protokola.без_опоры(protocol_md, источник_опоры)
+                    if лишние_факты:
+                        показы = [ф["показ"] for ф in лишние_факты]
+                        self.cards.open(project_id, "fact_no_source",
+                                        f"Протокол встречи {meeting.get('date') or ''}: факты без опоры — {len(лишние_факты)}",
+                                        {"факты": [{"показ": ф["показ"], "вид": ф["вид"], "строка": ф["строка"][:300]}
+                                                   for ф in лишние_факты][:20]}, meeting_id)
+                        _примечание = "; ".join(x for x in (
+                            _примечание, "факты без опоры в источнике: " + ", ".join(показы)[:180]) if x)
+                        self.s.update("meetings", meeting_id, build_note=_примечание)
+                except Exception as exc:  # noqa: BLE001 — проверка не должна ронять сохранённый протокол
+                    self.step_failed(project_id, meeting_id, "Факты без опоры", exc)
+                # Опора блоков (P1-2, 04.12.2026): у каждого содержательного абзаца — цитата/таймкод источника.
+                # В документ пометки не идут: журнал data/logs/protocol_evidence.jsonl; блок без опоры и с
+                # конкретикой (число/дата/имя) — карточкой. Сбой привязки сохранение не роняет.
+                try:
+                    from . import evidence_blokov
+                    итог_опоры = evidence_blokov.привязать(protocol_md, источник_фактов)
+                    evidence_blokov.записать(итог_опоры, evidence_blokov.журнал_путь(), meeting_id)
+                    if итог_опоры["без_опоры"]:
+                        for б in evidence_blokov.для_карточек(итог_опоры):
+                            self.cards.open(project_id, "block_no_source",
+                                            f"Протокол встречи {meeting.get('date') or ''}: блок без опоры в источнике",
+                                            {"блок": б["блок"], "причина": б["причина"]}, meeting_id)
+                        _примечание = "; ".join(x for x in (
+                            _примечание, f"блоков без опоры в источнике: {итог_опоры['без_опоры']}") if x)
+                    elif итог_опоры["блоков"]:
+                        _примечание = "; ".join(x for x in (
+                            _примечание, evidence_blokov.строка(итог_опоры)) if x)
+                    self.s.update("meetings", meeting_id, build_note=_примечание)
+                except Exception as exc:  # noqa: BLE001 — привязка опоры не должна ронять сохранённый протокол
+                    self.step_failed(project_id, meeting_id, "Опора блоков", exc)
                 # Покрытие тем (26.11.2026; близнец Планёрки E4): реестр тем источника (`reestr_tem`) против абзацев
                 # протокола. Непокрытые ключевые темы (вес ≥ порога) — карточкой «Разбора» (verification_topic) и
                 # строкой в примечании сборки; текст протокола не меняется. Сбой сверки сохранение не роняет.
