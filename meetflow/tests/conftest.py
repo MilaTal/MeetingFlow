@@ -10,6 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ["MEETFLOW_LLM"] = "mock"
+os.environ["GLM_CHECK"] = "0"  # 03.12.2026: GLM-проверка полноты — внешний вызов; свой тест включает
 # Рабочий data/models.json тестам не виден: маршруты задают сами тесты (09.10.26). Папка временная: «Модели» без
 # файла кладут справочник заготовок (15.10.26) — в репозиторий он не попадает.
 import tempfile  # noqa: E402

@@ -2981,6 +2981,41 @@ class MeetingPipeline:
                     self.step_failed(project_id, meeting_id, "Дополнение пропусков", exc)
                 # 29.11 (п8 владелицы, зеркало Планёрки): реестр после повествования, контроль-блок в самый конец.
                 protocol_md = перенести_реестр_вниз(protocol_md)
+                # 03.12.2026 (слово владелицы): GLM-проверка полноты ДО контроля Клода — контроль видит уже
+                # исправленный текст. Патчи «цитата→замена» с откатом; неразрешимые находки — карточками;
+                # сбой/таймаут GLM сборку не блокирует; вызов учитывается в бюджете прогона.
+                try:
+                    from . import glm_proverka as _glm
+                    from ..connectors.llm_routes import PointLLM as _PointLLM
+                    _glm_имя, _glm_ep = _glm.точка_glm()
+                    if _glm_ep:
+                        _glm_эп = {**_glm_ep, "max_tokens": 8000, "timeout_sec": 600}
+                        _glm_точка = _PointLLM(_glm_имя, _glm_эп)
+                        _glm_реестр = None
+                        try:
+                            from . import reestr_tem as _rt_glm
+                            _проекты_glm = self.s.q("SELECT name, aliases FROM projects WHERE deleted=0 AND archived=0")
+                            _aliases_glm = {p["name"]: ", ".join(json.loads(p["aliases"] or "[]"))
+                                            for p in _проекты_glm if p["name"]}
+                            _glm_реестр = _rt_glm.темы(_источник, _aliases_glm)
+                        except Exception:  # noqa: BLE001 — без реестра GLM проверит по фрагменту источника
+                            _glm_реестр = None
+
+                        def _glm_карточка(находка: dict) -> None:
+                            self.cards.open(project_id, "glm_finding",
+                                            f"GLM-проверка: {(находка.get('what') or 'проверить')[:120]}",
+                                            {"quote": (находка.get("quote") or "")[:500],
+                                             "why": (находка.get("why") or "")[:300]}, meeting_id)
+
+                        protocol_md, _glm_стат = _glm.проверить(
+                            встреча=meeting_id, источник=_источник, протокол=protocol_md, реестр=_glm_реестр,
+                            вызвать=lambda s, u: self._call(_glm_точка, budget, "glm_проверка", s, u, meeting_id),
+                            завести_карточку=_glm_карточка, модель=_glm_эп.get("model") or _glm_имя)
+                        _glm_строка = _glm.строка(_glm_стат)
+                        if _glm_строка:
+                            _примечание = (_примечание + "; " + _glm_строка).strip("; ")
+                except Exception as exc:  # noqa: BLE001 — GLM не должен ронять сохранённый протокол
+                    self.step_failed(project_id, meeting_id, "GLM-проверка", exc)
                 # 01.12.2026 (паритет с ПЛ, слово владелицы): контроль итогового протокола тремя точками
                 # (Anthropic → Qwen API → DeepSeek). Сбой/отказ не роняет сборку; блок честно говорит «не выполнен».
                 try:
