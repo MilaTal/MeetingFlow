@@ -3124,6 +3124,22 @@ class MeetingPipeline:
                     from . import fakty_protokola
                     источник_опоры = source.text + ("\n" + notes_text if notes_text else "")
                     лишние_факты = fakty_protokola.без_опоры(protocol_md, источник_опоры)
+                    # Факт из прежнего протокола — перенос, а не фабрикация (правило 6, сверка 27.11): в ПЛ
+                    # такие помечаются отдельно; в MF карточку не заводим, чтобы не заваливать «Разбор»
+                    # перенесёнными сроками/суммами.
+                    прежние_ключи, прежние_числа = set(), set()
+                    try:
+                        for ряд in self.s.q(
+                                "SELECT p.protocol_md FROM protocol_versions p JOIN meetings m ON m.id=p.meeting_id "
+                                "WHERE m.project_id=? AND m.date<? ORDER BY m.date DESC, p.version DESC LIMIT 5",
+                                (project_id, meeting.get("date"))):
+                            прежний = ряд["protocol_md"] or ""
+                            прежние_ключи |= {ф["ключ"] for ф in fakty_protokola.факты(прежний)}
+                            прежние_числа |= fakty_protokola._числа_источника(прежний)
+                    except Exception:  # noqa: BLE001 — без прежних протоколов проверка тоже работает
+                        pass
+                    лишние_факты = [ф for ф in лишние_факты
+                                    if not (ф["ключ"] in прежние_ключи or ф.get("основа") in прежние_числа)]
                     if лишние_факты:
                         показы = [ф["показ"] for ф in лишние_факты]
                         self.cards.open(project_id, "fact_no_source",
