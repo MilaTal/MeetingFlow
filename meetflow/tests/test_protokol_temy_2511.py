@@ -144,7 +144,9 @@ def test_потерянные_факты_карточка_и_строка(make_p
     карточки = store.q("SELECT kind, title, payload FROM cards WHERE meeting_id=? AND kind='fact_loss'", (mid,))
     assert len(карточки) == 1 and "не вошли факты" in карточки[0]["title"]
     данные = json.loads(карточки[0]["payload"])
-    assert данные["потеряно"] == 2
+    # PL-модуль с 27.11 (P0 3.1) считает даты фактами: в источнике 32 млн, 70% и дата 10.10 —
+    # протокол MockLLM без них, потеряно 3 (прежнее ожидание 2 — до зеркала PL→MF 03.12).
+    assert данные["потеряно"] == 3
     примечание = store.get("meetings", mid)["build_note"] or ""
     assert "не вошли факты" in примечание and "32 млн рублей" in примечание
 
