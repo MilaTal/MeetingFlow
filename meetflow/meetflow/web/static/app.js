@@ -1158,6 +1158,37 @@ let allUsers = [];
 // как», а исполнителя задачи по номеру ищем здесь, иначе задача на записи «не подтверждён» стояла в реестре «user #N» и
 // не попадала в отбор «Ответственный».
 let всяКоманда = [];
+// 03.12.2026 (зеркало ПЛ): поиск в «Команде» — запрос хранится по вкладке, как в Планёрке.
+let teamSearch = { internal: "", external: "" };
+function teamSearchText(u) {
+  return [u.full_name, u.role, u.project_role, u.department, u.organization, u.login, u.email,
+          u.is_external ? "внешняя команда" : "внутренняя команда", u.access_role]
+    .filter(Boolean).join(" ").toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ").trim();
+}
+function wireTeamSearch(users, external) {
+  const q = document.getElementById("team-q");
+  if (!q) return;
+  const ключ = external ? "external" : "internal";
+  // Список свёрнут («Показать все»), поэтому фильтруем данные и перерисовываем карточку, а не прячем
+  // строки в DOM: иначе совпадение за пределами первых строк не найти. Фокус и курсор возвращаем в строку.
+  const перерисовать = () => {
+    renderTeamList(external).then(() => {
+      const снова = document.getElementById("team-q");
+      if (!снова) return;
+      снова.focus();
+      try { снова.setSelectionRange(снова.value.length, снова.value.length); } catch (e) { /* не критично */ }
+    });
+  };
+  let таймер = null;
+  q.addEventListener("input", () => {
+    teamSearch[ключ] = q.value;
+    clearTimeout(таймер);
+    таймер = setTimeout(перерисовать, 200);   // пауза 200 мс, как в Планёрке; запрос к серверу — только за списком
+  });
+  document.getElementById("team-q-reset")?.addEventListener("click", () => {
+    teamSearch[ключ] = ""; q.value = ""; clearTimeout(таймер); перерисовать();
+  });
+}
 function человекКоманды(id) {
   return всяКоманда.find(u => u.id === id) || allUsers.find(u => u.id === id) || null;
 }
@@ -5208,6 +5239,12 @@ function teamLeadHtml(u, admin) { return ""; }
 
 async function renderTeamList(external) {
   const users = (await api("/users")).filter(u => !!u.is_external === external);
+  const ключ = external ? "external" : "internal";
+  const запрос = teamSearch[ключ] || "";
+  // Поиск по всем записям, а не по видимым строкам: список свёрнут («Показать все»), поэтому фильтр
+  // применяется до отрисовки. Пустой запрос — весь список, как раньше.
+  const слова = запрос.toLowerCase().replace(/ё/g, "е").split(/\s+/).filter(Boolean);
+  const найденные = слова.length ? users.filter(u => слова.every(w => teamSearchText(u).includes(w))) : users;
   const admin = isAdmin();
   const superAdmin = isSuperAdmin();
   const ROLE_LABEL = { super_admin: "Супер-админ", project_admin: "Админ", member: "Участник" };
@@ -5261,11 +5298,11 @@ async function renderTeamList(external) {
   // Колонка входа свёрнута по умолчанию (запрос пользователя 19.09.26): в заголовке значок ключа, по клику — разворачивается.
   const accessExpanded = localStorage.getItem("teamAccessExpanded") === "1";
   document.getElementById("users-list").outerHTML = users.length
-    ? `<div id="users-list" class="card card-output${admin && !accessExpanded ? " access-collapsed" : ""}"><div class="table-scroll"><table class="team-table"><thead><tr><th class="team-name">ФИО</th><th class="team-pos" title="Должность и роль на проекте">Должность и роль</th><th class="team-dept">${external ? "Организация" : "Отдел"}</th><th class="team-access">Доступ</th>${admin ? `<th class="c-act" aria-label="Изменить"></th><th class="c-del" aria-label="Удалить"></th><th class="access-col"><button type="button" class="access-toggle" id="access-toggle" aria-expanded="${accessExpanded}" title="${accessExpanded ? "Свернуть колонку входа" : "Показать вход по логину и паролю"}"><svg class="key-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3M14 9l2 2"/></svg><span class="access-toggle-label">Вход по логину и паролю</span><span class="access-chevron" aria-hidden="true">›</span></button>${superAdmin ? " " + подсказкаПаролейHtml() : ""}</th>` : ""}</tr></thead><tbody>
-        ${users.map(u => `<tr data-user-id="${u.id}"><td><div class="team-cap-name">${esc(u.full_name)}${u.is_confirmed === false ? ` <span class="badge badge-neutral" title="Названа в Протоколе не полностью — уточните ФИО на странице «Разбор»">Не подтверждён</span>` : ""}${teamLeadHtml(u, admin)}</div></td><td class="team-pos"><div class="team-cap-pos">${teamPositionHtml(u)}</div></td><td><div class="team-cap-dept">${esc(external ? ([u.organization, u.department].filter(Boolean).join(" · ") || "—") : (u.department || "—"))}</div></td>
+    ? `<div id="users-list" class="card card-output${admin && !accessExpanded ? " access-collapsed" : ""}"><div class="qbar list-q"><input id="team-q" type="search" aria-label="Поиск в команде" placeholder="${esc(external ? "Поиск: фамилия, роль или организация" : "Поиск: фамилия, должность или отдел")}" value="${esc(запрос)}" autocomplete="off"><button type="button" class="btn-link" id="team-q-reset">Сбросить</button></div><div class="table-scroll"><table class="team-table"><thead><tr><th class="team-name">ФИО</th><th class="team-pos" title="Должность и роль на проекте">Должность и роль</th><th class="team-dept">${external ? "Организация" : "Отдел"}</th><th class="team-access">Доступ</th>${admin ? `<th class="c-act" aria-label="Изменить"></th><th class="c-del" aria-label="Удалить"></th><th class="access-col"><button type="button" class="access-toggle" id="access-toggle" aria-expanded="${accessExpanded}" title="${accessExpanded ? "Свернуть колонку входа" : "Показать вход по логину и паролю"}"><svg class="key-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3M14 9l2 2"/></svg><span class="access-toggle-label">Вход по логину и паролю</span><span class="access-chevron" aria-hidden="true">›</span></button>${superAdmin ? " " + подсказкаПаролейHtml() : ""}</th>` : ""}</tr></thead><tbody>
+        ${найденные.map(u => `<tr data-user-id="${u.id}" data-search="${esc(teamSearchText(u))}"><td><div class="team-cap-name">${esc(u.full_name)}${u.is_confirmed === false ? ` <span class="badge badge-neutral" title="Названа в Протоколе не полностью — уточните ФИО на странице «Разбор»">Не подтверждён</span>` : ""}${teamLeadHtml(u, admin)}</div></td><td class="team-pos"><div class="team-cap-pos">${teamPositionHtml(u)}</div></td><td><div class="team-cap-dept">${esc(external ? ([u.organization, u.department].filter(Boolean).join(" · ") || "—") : (u.department || "—"))}</div></td>
           <td class="team-access">${roleCell(u)}</td>${admin ? `<td class="c-act"><button class="btn-icon user-edit" data-id="${u.id}" title="Изменить: опечатка, дополнить сведения" aria-label="Изменить">&#9998;</button>${/* «Подтвердить» у неподтверждённой записи, как в Планёрке (решение владелицы 24.10.2026, вариант «а») */ u.is_confirmed === false ? `<button class="btn-sm user-confirm" data-id="${u.id}" title="Отметить, что это реальный человек: запись начнёт использоваться, вопрос о ней в «Разборе» закроется">Подтвердить</button>` : ""}</td>
           <td class="c-del danger-action-cell"><button class="btn-icon danger-action user-delete" data-id="${u.id}" title="Удалить" aria-label="Удалить">&#128465;</button></td>` : ""}${accessCell(u)}</tr>`).join("")}
-      </tbody></table></div></div>`
+      </tbody></table></div><div id="team-nothing" class="empty-state"${запрос && !найденные.length ? "" : " hidden"}>Ничего не найдено. Проверьте слова или нажмите «Сбросить».</div><div class="reg-foot" id="team-found">Найдено ${найденные.length} из ${users.length}</div></div>`
     : `<div id="users-list" class="card empty-state">${external ? "Внешних контактов пока нет." : "Сотрудников пока нет."}</div>`;
   collapseLongTable(document.querySelector("#users-list tbody"), LONG_LIST_LIMIT, "users-list");
   if (admin) {
@@ -5281,6 +5318,7 @@ async function renderTeamList(external) {
       $toggle.title = collapsed ? "Показать вход по логину и паролю" : "Свернуть колонку входа";
     });
   }
+  wireTeamSearch(users, external);
 }
 
 // Переключение режима входа (решение 19.09.26): кнопка в левом меню, видна только администратору.

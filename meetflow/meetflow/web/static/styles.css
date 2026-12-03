@@ -1827,3 +1827,13 @@ mark.zapis-mark { background: var(--accent-soft); color: inherit; box-shadow: in
 .task-context summary { cursor: pointer; }
 .task-context .doc-cell-sub { display: block; margin-top: 2px; }
 .task-context-quote { display: block; margin-top: 2px; color: var(--text-muted); }
+
+/* 03.12.2026 (зеркало ПЛ): поиск в «Команде» — строка, счётчик, пустой результат. */
+.qbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 10px; margin: 0 0 10px;
+  border: 1px solid var(--accent-border); border-radius: var(--radius-sm); background: #fff; }
+.qbar:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(104, 99, 191, .12); }
+.qbar input { flex: 1; min-width: 180px; border: none; outline: none; padding: 5px; font-size: 14px; background: transparent; }
+.reg-foot { padding: 10px 14px; font-size: 13px; color: var(--text-muted); }
+#users-list tbody tr[hidden] { display: none; }
+#team-nothing { margin: 8px 0 0; }
+@media (max-width: 700px) { .qbar input { min-width: 120px; } }
