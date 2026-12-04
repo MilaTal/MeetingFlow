@@ -1711,8 +1711,12 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
             if body.decision == "other":
                 name = found
         try:
+            team_uid = None
+            if body.decision in ("yes", "other"):
+                ряд = store.q("SELECT id FROM accounts WHERE full_name = ?", (name,))
+                team_uid = ряд[0]["id"] if ряд else None
             out = voice_review.primenit(base, body.ids, body.decision, name,
-                                        kto=u.get("name") or u.get("role") or "")
+                                        kto=u.get("name") or u.get("role") or "", team_uid=team_uid)
             return {**out, "vybran": body.vybran}
         except (voice_review.RazborNeTot, OSError) as exc:
             raise HTTPException(422, str(exc)) from exc

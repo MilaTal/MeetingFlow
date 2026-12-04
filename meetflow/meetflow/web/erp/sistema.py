@@ -1100,7 +1100,11 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
             if body.reshenie == voice_review.OTHER:
                 name = found
         try:
-            res = voice_review.primenit(base(), body.ids, body.reshenie, name, kto=ctx.name(u))
+            team_uid = None
+            if body.reshenie in voice_review.V_ETALON:
+                ряд = store.q("SELECT id FROM accounts WHERE full_name = ?", (name,))
+                team_uid = ряд[0]["id"] if ряд else None
+            res = voice_review.primenit(base(), body.ids, body.reshenie, name, kto=ctx.name(u), team_uid=team_uid)
         except voice_review.RazborNeTot as e:
             raise HTTPException(400, str(e)) from e
         except voice_rule.BazaNeTa as e:

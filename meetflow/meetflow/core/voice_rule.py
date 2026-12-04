@@ -41,6 +41,16 @@ POROG = 0.65          # косинус центра говорящего к це
 OTRYV = 0.10          # отрыв от второго кандидата
 PODSKAZKA = 0.55      # нижняя граница подсказки «вероятно, …» (по itog_1710.json, см. выше)
 MIN_SEK = 10.0        # меньше 10 с речи у говорящего — только подсказка: центр по короткому куску ненадёжен (17.10.26)
+# Персональный порог и жёсткие негативы (P1-3, 04.12.2026). ГЛОБАЛЬНЫЕ 0,65/0,10 НЕ МЕНЯЮТСЯ: персональный
+# порог может быть только НИЖЕ 0,65 и только после 5 принятых отпечатков, если разброс внутри человека
+# позволяет (5-й процентиль близости к своему центру ≥ 0,62) и рядом нет жёстких негативов. Ниже 0,62 не опускаем.
+PERSONAL_MIN = 0.62
+PERSONAL_START = 5
+PERSONAL_SHIFT = 0.03
+# Жёсткий негатив: отпечаток, который оператор отверг для этого человека («не он»). Если говорящий ближе к
+# отвергнутому отпечатку, чем к центру человека (в пределах 0,02), имя не ставим — только подсказка.
+NEG_VETO = 0.75
+NEG_MARGIN = 0.02
 MODEL = "pyannote/wespeaker-voxceleb-resnet34-LM"
 CODE_LINKED_PROJECTS = ("erp",)
 # Эталон человека — только отпечатки, подтверждённые на слух (и, когда появится, ответом оператора «это он»).
@@ -127,6 +137,15 @@ def _cos(one: list[float], other: list[float]) -> float:
     return sum(a * b for a, b in zip(one, other))
 
 
+def _квонтиль(значения: list[float], доля: float) -> float:
+    """Простой процентиль (ближайший ранг): для 5 принятых отпечатков даёт минимум, для многих — нижний край."""
+    if not значения:
+        return 0.0
+    упорядочены = sorted(значения)
+    индекс = max(0, min(len(упорядочены) - 1, int(round(доля * (len(упорядочены) - 1)))))
+    return упорядочены[индекс]
+
+
 def _unpack(blob: bytes) -> list[float]:
     import struct
 
@@ -160,6 +179,13 @@ def etalony(path) -> tuple[dict[str, list[float]], dict]:
         rows = con.execute(
             f"SELECT p.full_name, s.embedding, {model_sql}, COALESCE(s.origin_project, ''), {review_sql} "
             "FROM voice_sample s JOIN voice_person p ON p.id = s.person_id WHERE p.confirmed = 1").fetchall()
+        # Жёсткие негативы (P1-3): отпечатки, которые оператор отверг для человека («не он»). У них нет
+        # person_id, в эталон они не идут; review_name — кого именно отвергли.
+        neg_rows = []
+        if "review" in columns and "review_name" in columns:
+            neg_rows = con.execute(
+                f"SELECT COALESCE(s.review_name, ''), s.embedding, {model_sql} FROM voice_sample s "
+                "WHERE COALESCE(s.review, '') = 'no' AND COALESCE(s.review_name, '') != ''").fetchall()
     except sqlite3.DatabaseError as exc:
         raise BazaNeTa(f"база голосов не читается: {exc}") from exc
     finally:
@@ -188,7 +214,34 @@ def etalony(path) -> tuple[dict[str, list[float]], dict]:
     widths = {len(c) for c in centry.values()}
     if len(widths) != 1:
         raise BazaNeTa("отпечатки людей в базе разной длины — сняты разными моделями; опознание не выполнено")
-    return centry, {"lyudey": len(centry), "otpechatkov": sum(len(v) for v in by_person.values()), "path": str(path)}
+    negatives: dict[str, list[list[float]]] = {}
+    for имя, blob, model in neg_rows:
+        if model not in ("", MODEL):
+            continue
+        # review_name у «не он» иногда хранит нескольких кандидатов через «;» — негатив к каждому.
+        for часть in re.split(r"[;,]", имя or ""):
+            ключ = часть.strip()
+            if not ключ:
+                continue
+            negatives.setdefault(ключ, []).append(_unit(_unpack(blob)))
+    negatives = {k: v[:50] for k, v in negatives.items() if v}
+    porogi: dict[str, float] = {}
+    for имя, vectors in by_person.items():
+        порог = POROG
+        if len(vectors) >= PERSONAL_START:
+            центр = centry[имя]
+            q05 = _квонтиль([_cos(_unit(v), центр) for v in vectors], 0.05)
+            негатив_близко = max((_cos(центр, n) for n in negatives.get(имя, [])), default=0.0)
+            if q05 >= PERSONAL_MIN and негатив_близко < 0.60:
+                порог = max(PERSONAL_MIN, min(POROG, round(q05 - PERSONAL_SHIFT, 3)))
+        porogi[имя] = порог
+    сводка = {"lyudey": len(centry), "otpechatkov": sum(len(v) for v in by_person.values()), "path": str(path),
+              "porogi": porogi,
+              "personal_porog": sum(1 for p in porogi.values() if p < POROG),
+              "negatives": {k: len(v) for k, v in negatives.items()},
+              "hard_negatives": sum(len(v) for v in negatives.values()),
+              "_negatives": negatives}
+    return centry, сводка
 
 
 # ------------------------------------------------------------------------------------------ правило
@@ -219,7 +272,42 @@ def reshit(center: list[float], centry: dict[str, list[float]], porog: float = P
             "second": second, "second_cosine": round(second_cosine, 3)}
 
 
-def opoznat(samples: list[dict], centry: dict[str, list[float]], in_team=None, settings: dict | None = None) -> dict:
+def применить_персональные(found: dict, center: list[float], base: dict | None = None,
+                           settings: dict | None = None, seconds: float | None = None) -> dict:
+    """Персональный порог и жёсткий негатив к решению `reshit` (P1-3). Глобальные 0,65/0,10 не меняются.
+
+    Вверх — только если у человека есть история (5+ отпечатков) и его персональный порог ниже 0,65: решение
+    `hint` становится `confirmed` при косинусе ≥ персонального порога, том же отрыве 0,10 и минимуме речи.
+    Вниз — если говорящий так же близок к отвергнутому «не он» отпечатку, как к человеку: `confirmed` → `hint`.
+    """
+    if not found or not base:
+        return found
+    settings = settings or {"porog": POROG, "otryv": OTRYV, "podskazka": PODSKAZKA, "min_sek": MIN_SEK}
+    имя = (found.get("name") or "").strip()
+    if not имя:
+        return found
+    порог = float((base.get("porogi") or {}).get(имя, settings.get("porog", POROG)))
+    found["personal_porog"] = round(порог, 3)
+    if (found.get("status") == HINT and порог < float(settings.get("porog", POROG)) - 1e-9
+            and float(found.get("cosine") or 0) >= порог - 1e-9
+            and float(found.get("gap") or 0) >= float(settings.get("otryv", OTRYV)) - 1e-9
+            and (seconds is None or seconds >= float(settings.get("min_sek", MIN_SEK)))):
+        found["status"] = CONFIRMED
+        found["reason"] = ""
+        found["personal_threshold_applied"] = True
+    if found.get("status") == CONFIRMED:
+        негативы = (base.get("_negatives") or {}).get(имя) or []
+        if негативы:
+            ближайший = max(_cos(center, neg) for neg in негативы)
+            found["negative_cosine"] = round(ближайший, 3)
+            if ближайший >= NEG_VETO - 1e-9 and ближайший >= float(found.get("cosine") or 0) - NEG_MARGIN:
+                found["status"] = HINT
+                found["reason"] = "похож на отклонённый отпечаток «не он» — проверьте"
+    return found
+
+
+def opoznat(samples: list[dict], centry: dict[str, list[float]], in_team=None, settings: dict | None = None,
+            base: dict | None = None) -> dict:
     """{метка: решение} для всех говорящих записи. `samples` — окна с `speaker` и `embedding`.
 
     `in_team(ФИО) -> ФИО «Команды» или None`: ФИО ставится только человеку из «Команды» этого продукта (как и раньше);
@@ -242,11 +330,13 @@ def opoznat(samples: list[dict], centry: dict[str, list[float]], in_team=None, s
     min_sek = float(settings.get("min_sek", MIN_SEK))
     out = {}
     for speaker, vectors in by_speaker.items():
-        found = reshit(centr(vectors), centry, settings["porog"], settings["otryv"], settings["podskazka"])
+        центр = centr(vectors)
+        found = reshit(центр, centry, settings["porog"], settings["otryv"], settings["podskazka"])
         found["windows"] = len(vectors)
         found["seconds"] = None if seconds.get(speaker) is None else round(seconds[speaker], 1)
         found["base_name"] = found["name"]
         found["reason"] = ""
+        found = применить_персональные(found, центр, base=base, settings=settings, seconds=found["seconds"])
         if found["status"] == CONFIRMED and found["seconds"] is not None and found["seconds"] < min_sek:
             found["status"] = HINT
             found["reason"] = f"мало речи: {found['seconds']:.0f} с, нужно не меньше {min_sek:.0f} с"

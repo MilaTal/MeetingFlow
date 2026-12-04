@@ -176,7 +176,7 @@ def process(wav_path: str | Path, text: str, meta: dict, *, meeting_id: int, mee
                 def _имён_уверенно(под_samples, под_segments):
                     try:
                         пробно = voice_rule.opoznat(под_samples, centry, in_team=in_team_factory(team),
-                                                    settings=settings)
+                                                    settings=settings, base=base_info)
                     except Exception:  # noqa: BLE001 — проверка варианта не должна ронять шаг
                         return 0
                     return len({v["name"] for v in пробно.values()
@@ -187,7 +187,8 @@ def process(wav_path: str | Path, text: str, meta: dict, *, meeting_id: int, mee
                 if разделено:
                     notes.append("слипшиеся голоса разделены: " + "; ".join(
                         f"{r['label']} — окон {r['windows']}, групп {r['groups']}" for r in разделено))
-                identified = voice_rule.opoznat(embedded, centry, in_team=in_team_factory(team), settings=settings)
+                identified = voice_rule.opoznat(embedded, centry, in_team=in_team_factory(team),
+                                                settings=settings, base=base_info)
                 names = {label: v["name"] for label, v in identified.items()
                          if v.get("status") == voice_rule.CONFIRMED and v.get("name")}
                 voice_rule.zapisat(uploads_root or Path("data/uploads"), int(meeting_id), identified,

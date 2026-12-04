@@ -413,13 +413,15 @@ def _razlozhit(base_path, settings: dict) -> tuple[dict, dict, str]:
                                  "vremya": _vremya(row["start_sec"]), "phrase": row["phrase"], "otryvok": est})
     for kl in klastery.values():
         vectors = kl.pop("vectors")
+        центр = voice_rule.centr(vectors)
         try:
-            found = voice_rule.reshit(voice_rule.centr(vectors), centry, settings["porog"], settings["otryv"],
+            found = voice_rule.reshit(центр, centry, settings["porog"], settings["otryv"],
                                       settings["podskazka"]) if centry else None
         except voice_rule.BazaNeTa:
             found = None
         found = found or {"status": voice_rule.NONE, "name": "", "cosine": 0.0, "gap": 0.0, "second": "", "second_cosine": 0.0}
-        status, prichina = found["status"], ""
+        found = voice_rule.применить_персональные(found, центр, base=base, settings=settings, seconds=kl["seconds"])
+        status, prichina = found["status"], found.get("reason") or ""
         if status == voice_rule.CONFIRMED and kl["seconds"] < min_sek:
             # как при распознавании (`voice_rule.opoznat`): центр по короткому куску ненадёжен — только «вероятно»
             status, prichina = voice_rule.HINT, f"мало речи: {kl['seconds']:.0f} с, нужно не меньше {min_sek:.0f} с"
@@ -478,10 +480,14 @@ def prinyat_po_pravilu(base_path, *, udalyat_otryvki: bool = True) -> dict:
                            f"отрыв {_num(kl['gap'])}" + (f" (второй — {kl['second']}, {_num(kl['second_cosine'])})"
                                                          if kl["second"] else ""))
                 marks = ",".join("?" * len(kl["ids"]))
+                # P1-3 (04.12.2026): структурные колонки кандидата и для auto_rule — калибровка персонального
+                # порога и аудит читают числа без разбора текста review_by (зеркало Планёрки 02.12).
+                kandidat = {"name": kl["kandidat"], "cosine": kl["cosine"], "gap": kl["gap"],
+                            "second": kl["second"], "second_cosine": kl["second_cosine"], "status": kl["status"]}
                 cur = con.execute(
-                    "UPDATE voice_sample SET review = ?, review_name = ?, review_by = ?, review_at = ?, clip_file = '' "
-                    f"WHERE id IN ({marks}) AND COALESCE(review, '') = ''",
-                    [AUTO, kl["kandidat"][:200], pravilo[:200], now, *kl["ids"]])
+                    "UPDATE voice_sample SET review = ?, review_name = ?, review_by = ?, review_at = ?, clip_file = '', "
+                    f"{_SET_PRAVILO} WHERE id IN ({marks}) AND COALESCE(review, '') = ''",
+                    [AUTO, kl["kandidat"][:200], pravilo[:200], now, *_pravilo_stroki(kandidat), *kl["ids"]])
                 otpechatkov += cur.rowcount
             con.commit()
         finally:
@@ -534,15 +540,26 @@ def ochered(base_path) -> dict:
     for kl in pokaz:
         kl["otpechatki"] = kl["otpechatki"][:POKAZAT_V_KLASTERE]
         kl["dva_kandidata"] = dva_kandidata(kl, settings)
+        # Active learning (P1-3, 04.12.2026): «вероятно» у порога или малый отрыв, либо два почти равных
+        # кандидата — такие карточки первыми: решение человека сильнее всего уточняет персональный порог.
+        kl["seraya_zona"] = bool(
+            (kl["status"] == voice_rule.HINT and (float(kl.get("cosine") or 0) < 0.70
+                                                  or float(kl.get("gap") or 0) < float(settings["otryv"])))
+            or kl["dva_kandidata"])
     for g in gruppy.values():
-        g["klastery"].sort(key=lambda kl: (kl["ref"], kl["label"]), reverse=True)
+        g["klastery"].sort(key=lambda kl: (not kl.get("seraya_zona"), float(kl.get("gap") or 0), kl["ref"], kl["label"]))
         g["status"] = voice_rule.HINT if g["imya"] else voice_rule.NONE
-    poryadok = sorted(gruppy.values(), key=lambda g: (not g["imya"], -g["otpechatkov"], g["imya"]))
+        g["seraya_zona"] = sum(1 for kl in g["klastery"] if kl.get("seraya_zona"))
+    poryadok = sorted(gruppy.values(),
+                      key=lambda g: (not g["imya"], -g.get("seraya_zona", 0), -g["otpechatkov"], g["imya"]))
+    pp, rr = po_pravilu(base_path), reshennye(base_path)
+    серых = sum(1 for kl in pokaz if kl.get("seraya_zona"))
     return {"gruppy": poryadok, "otpechatkov": sum(kl["vsego"] for kl in pokaz), "klasterov": len(pokaz),
             "s_otryvkom": s_otryvkom, "bez_materiala": len(nepon) - len(pokaz), "pravilo": settings,
             "etalon": {"lyudey": base.get("lyudey", 0), "otpechatkov": base.get("otpechatkov", 0)},
-            "etalon_net": etalon_net, "otryvki": nastroyki(), "po_pravilu": po_pravilu(base_path),
-            "reshennye": reshennye(base_path)}
+            "etalon_net": etalon_net, "otryvki": nastroyki(), "po_pravilu": pp, "reshennye": rr,
+            "metriki": {"auto": pp.get("klasterov", 0), "na_proverku": len(pokaz), "seraya_zona": серых,
+                        "resheno_lyudmi": rr.get("lyudmi", 0), "otpechatkov": sum(kl["vsego"] for kl in pokaz)}}
 
 
 POKAZAT_PO_PRAVILU = 300             # сколько принятых правилом говорящих показывать списком (свежие первыми)
@@ -751,7 +768,48 @@ def kandidaty_pravila(base_path, ids, *, po_pravilu: bool = False) -> dict[int, 
     return {int(r["id"]): po_klyuchu[_klyuch(r)] for r in vybrany if _klyuch(r) in po_klyuchu}
 
 
-def _chelovek(con: sqlite3.Connection, imya: str, kto: str) -> int:
+def _обеспечить_team_uid(con: sqlite3.Connection) -> None:
+    """Колонка team_uid в общей базе (P1-3, 04.12.2026): связь человека голоса с записью «Команды»."""
+    try:
+        con.execute("ALTER TABLE voice_person ADD COLUMN team_uid INTEGER")
+    except sqlite3.OperationalError:
+        pass
+
+
+def _добавить_алиасы(con: sqlite3.Connection, person_id: int, имена) -> list[str]:
+    """Дописать написания из меток источника (claimed_name) к подтверждённому человеку (P1-3)."""
+    from .norm_yo import ключ
+
+    row = con.execute("SELECT full_name, COALESCE(aliases, '') FROM voice_person WHERE id = ?", (person_id,)).fetchone()
+    if not row:
+        return []
+    полное, текущие = row[0] or "", [a.strip() for a in (row[1] or "").splitlines() if a.strip()]
+    есть = {ключ(полное)} | {ключ(a) for a in текущие}
+    фамилия = (полное.split() or [""])[0].lower().replace("ё", "е")
+    новые = []
+    for имя in имена:
+        имя = " ".join((имя or "").split())
+        if len(имя) < 3 or re.search(r"Говорящ|SPEAKER|\d", имя, re.IGNORECASE):
+            continue
+        части = имя.lower().replace("ё", "е").split()
+        полные = полное.lower().replace("ё", "е").split()
+        if not части or not полные or части[0] != фамилия:
+            continue
+        if len(части) < 2 or len(полные) < 2 or части[1][:1] != полные[1][:1]:
+            continue
+        if ключ(имя) in есть:
+            continue
+        новые.append(имя)
+        есть.add(ключ(имя))
+        if len(текущие) + len(новые) >= 20:
+            break
+    if новые:
+        con.execute("UPDATE voice_person SET aliases = ? WHERE id = ?",
+                    ("\n".join(текущие + новые)[:2000], person_id))
+    return новые
+
+
+def _chelovek(con: sqlite3.Connection, imya: str, kto: str, team_uid: int | None = None) -> int:
     """Человек общей базы по ФИО: полное имя, затем написание-синоним; нет — заводится подтверждённым (решение
     суперадминистратора на странице разбора и есть подтверждение). «Е» и «ё» — одна буква (правило владелицы 26.10.2026):
     «Фёдоров» находит записанного «Федорова», второй человек не заводится; ФИО в базе остаётся как было записано."""
@@ -764,19 +822,26 @@ def _chelovek(con: sqlite3.Connection, imya: str, kto: str) -> int:
     if row is None:
         for pid, aliases in con.execute("SELECT id, COALESCE(aliases, '') FROM voice_person WHERE confirmed = 1").fetchall():
             if ключ(imya) in [ключ(a) for a in aliases.splitlines() if a.strip()]:
+                if team_uid is not None:
+                    con.execute("UPDATE voice_person SET team_uid = ? WHERE id = ?", (int(team_uid), int(pid)))
                 return int(pid)
         cur = con.execute(
             "INSERT INTO voice_person (full_name, aliases, confirmed, confirmed_by, confirmed_at, created_at, note) "
             "VALUES (?, '', 1, ?, datetime('now'), datetime('now'), ?)",
             (imya[:200], (kto or "")[:200], f"разбор голосов, {datetime.now():%d.%m.%Y}"))
-        return int(cur.lastrowid)
-    if not row[1]:
-        con.execute("UPDATE voice_person SET confirmed = 1, confirmed_by = ?, confirmed_at = datetime('now') WHERE id = ?",
-                    ((kto or "")[:200], row[0]))
-    return int(row[0])
+        person_id = int(cur.lastrowid)
+    else:
+        person_id = int(row[0])
+        if not row[1]:
+            con.execute("UPDATE voice_person SET confirmed = 1, confirmed_by = ?, confirmed_at = datetime('now') WHERE id = ?",
+                        ((kto or "")[:200], person_id))
+    if team_uid is not None:
+        con.execute("UPDATE voice_person SET team_uid = ? WHERE id = ?", (int(team_uid), person_id))
+    return person_id
 
 
-def primenit(base_path, ids, reshenie: str, imya: str = "", kto: str = "") -> dict:
+def primenit(base_path, ids, reshenie: str, imya: str = "", kto: str = "",
+             team_uid: int | None = None) -> dict:
     """Решение по отпечаткам: {"razobrano", "otryvkov_udaleno", "klastery": [(проект, дата, встреча, метка), …]}.
 
     Меняются только строки, ещё ждущие разбора. «Это он» / «Другой человек» — нужен человек (ФИО полностью);
@@ -792,15 +857,19 @@ def primenit(base_path, ids, reshenie: str, imya: str = "", kto: str = "") -> di
     con = _connect(base_path)
     con.row_factory = sqlite3.Row
     try:
+        _обеспечить_team_uid(con)
         marks = ",".join("?" * len(ids))
         rows = con.execute(f"SELECT id, origin_project, origin_ref, COALESCE(meeting_key, '') AS meeting_key, "
-                           f"COALESCE(speaker_label, '') AS speaker_label, COALESCE(clip_file, '') AS clip_file "
+                           f"COALESCE(speaker_label, '') AS speaker_label, COALESCE(clip_file, '') AS clip_file, "
+                           f"COALESCE(claimed_name, '') AS claimed_name "
                            f"FROM voice_sample WHERE id IN ({marks}) AND {_ZHDYOT}", ids).fetchall()
         if not rows:
             return {"razobrano": 0, "otryvkov_udaleno": 0, "klastery": []}
         # кандидат правила — до решения: «да / другой» сразу кладут отпечаток в эталон (26.10.2026)
         kandidaty = kandidaty_pravila(base_path, ids)
-        person_id = _chelovek(con, imya, kto) if reshenie in V_ETALON else None
+        person_id = _chelovek(con, imya, kto, team_uid=team_uid) if reshenie in V_ETALON else None
+        if person_id is not None:
+            _добавить_алиасы(con, person_id, [row["claimed_name"] for row in rows])
         now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(sep=" ", timespec="seconds")
         con.executemany(
             "UPDATE voice_sample SET review = ?, review_name = ?, review_by = ?, review_at = ?, person_id = ?, clip_file = '', "
