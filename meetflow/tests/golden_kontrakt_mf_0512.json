@@ -1,0 +1,35 @@
+{
+  "53": {
+    "themes": 60,
+    "before_blocks": 47,
+    "after_blocks": 37,
+    "duplicates": 10,
+    "exact_duplicates": 0,
+    "sentence_duplicates": 0,
+    "project_repeats": 0,
+    "empty": 0,
+    "raw": 0
+  },
+  "54": {
+    "themes": 60,
+    "before_blocks": 27,
+    "after_blocks": 19,
+    "duplicates": 8,
+    "exact_duplicates": 0,
+    "sentence_duplicates": 0,
+    "project_repeats": 0,
+    "empty": 0,
+    "raw": 0
+  },
+  "55": {
+    "themes": 58,
+    "before_blocks": 42,
+    "after_blocks": 27,
+    "duplicates": 15,
+    "exact_duplicates": 0,
+    "sentence_duplicates": 0,
+    "project_repeats": 0,
+    "empty": 0,
+    "raw": 0
+  }
+}
