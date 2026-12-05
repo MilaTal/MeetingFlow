@@ -230,6 +230,20 @@ h3 { font-size: 16px; font-weight: 600; }
 .mon-ok { font-weight: 400; }
 .mon-bad { font-weight: 400; color: #b91c1c; }
 .mon-off { font-weight: 400; color: var(--text-muted); }
+/* P2.1 UX-аудит 29.11 (05.12.2026, зеркало Планёрки): карточки «Мониторинга» — grid-сетка, а не стопка с
+   margin-bottom. Широкие блоки (таблицы, службы, распознавание, очередь) занимают всю строку; короткие
+   («Под вопросом», норма конфликтов, суперадмин, автозапуск) — по половине и встают рядом. На узком экране —
+   одна колонка. */
+#monitoring-panel.mon-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); grid-auto-flow: row dense;
+  gap: 16px; align-items: start; }
+#monitoring-panel.mon-grid > .mon-wide { grid-column: 1 / -1; }
+#monitoring-panel.mon-grid > .mon-half { grid-column: span 6; }
+#monitoring-panel.mon-grid > .card, #monitoring-panel.mon-grid > .mon-section,
+#monitoring-panel.mon-grid > .mon-lead { margin-bottom: 0; }
+#monitoring-panel.mon-grid > [data-mon-block] { min-width: 0; }
+#monitoring-panel.mon-grid > .mon-half { height: 100%; }
+#monitoring-panel.mon-grid > .mon-half > .card { height: 100%; box-sizing: border-box; }
+@media (max-width: 900px) { #monitoring-panel.mon-grid > .mon-half { grid-column: 1 / -1; } }
 
 .mon-folder-form { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; align-items: center; }   /* подпись, поле и кнопка — по средней линии (14.10.26) */
 .mon-folder-form input { flex: 1 1 320px; min-width: 0; }
@@ -1284,12 +1298,25 @@ textarea.role-text { width: 100%; min-height: 5.2em; resize: vertical; line-heig
    буква стояла у левого края (x 302,4 при круге 301,6) и сливалась с обводкой — «круг без буквы»; у <button> центр давал
    браузер. Как в Планёрке (line.css, text-align: center). */
 .tip-ico { width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--text-muted); color: var(--text-muted);
-  background: none; font-size: 12.5px; line-height: 14px; padding: 0; cursor: help; font-family: inherit;
+  background: none; font-size: 12.5px; line-height: 14px; padding: 0; cursor: pointer; font-family: inherit;
   display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
-.tip-body { display: none; position: absolute; right: 0; top: 22px; width: 320px; max-width: 80vw; z-index: 30; background: var(--surface);
-  border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: 0 6px 24px rgba(0,0,0,.08); padding: 10px 12px;
-  font-size: 12.5px; color: var(--text); }
-.tip:hover .tip-body, .tip-ico:focus + .tip-body { display: block; }
+/* P2.3 UX-аудит 29.11 (05.12.2026, зеркало Планёрки): текст .tip-body остаётся источником для панели, но больше
+   не показывается absolute-областью поверх соседних колонок и не уходит за край экрана. */
+.tip-body { display: none !important; }
+.tip:hover .tip-ico, .tip:focus .tip-ico, .tip[aria-expanded="true"] .tip-ico { border-color: var(--accent); color: var(--accent); }
+.help-panel { position: fixed; z-index: 1200; top: 16px; right: 16px; bottom: 16px; width: min(420px, calc(100vw - 32px));
+  display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, .20); overflow: hidden; }
+.help-panel[hidden] { display: none; }
+.help-panel-head { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border);
+  font-weight: 600; font-size: 15.5px; color: var(--text); }
+.help-panel-head span { flex: 1 1 auto; }
+.help-panel-close { flex: 0 0 auto; }
+.help-panel-body { padding: 16px 20px; overflow: auto; overscroll-behavior: contain; white-space: normal; overflow-wrap: anywhere;
+  font-size: 15.5px; line-height: 1.5; color: var(--text); }
+@media (max-width: 700px) {
+  .help-panel { top: auto; left: 12px; right: 12px; bottom: 12px; width: auto; max-height: 70vh; border-radius: 14px; }
+}
 .reg-card { padding: 0; overflow: visible; }
 .reg-table { width: 100%; border-collapse: collapse; table-layout: auto; }
 .reg-table th { text-align: left; font-size: 13px; font-weight: 500; color: var(--text-muted); border-bottom: 1px solid var(--border);

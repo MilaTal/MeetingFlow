@@ -28,6 +28,69 @@ function отметитьВходЧерезПортал() {
 }
 
 const $main = document.getElementById("main");
+
+// --- P2.3 UX-аудит 29.11 (05.12.2026, зеркало Планёрки): подсказка «i» → боковая панель -------------------------
+// Было: .tip-body — absolute-область 320 px поверх соседних колонок; длинный текст уходил за край (замер 700:
+// левый край −234 px), на узком экране часть текста не читалась. Стало: один общий #help-panel (fixed, своя
+// прокрутка, перенос строк), открывается щелчком или Enter/Space с самого значка, закрывается Esc/кнопкой,
+// фокус возвращается на значок.
+let _подсказкаПанель = null;
+let _подсказкаЗначок = null;
+function панельПодсказки() {
+  if (_подсказкаПанель && _подсказкаПанель.isConnected) return _подсказкаПанель;
+  const панель = document.createElement("aside");
+  панель.id = "help-panel";
+  панель.className = "help-panel";
+  панель.hidden = true;
+  панель.setAttribute("role", "dialog");
+  панель.setAttribute("aria-modal", "false");
+  панель.setAttribute("aria-labelledby", "help-panel-title");
+  панель.innerHTML = `<div class="help-panel-head"><span id="help-panel-title">Подсказка</span>
+    <button type="button" class="btn-sm help-panel-close" aria-label="Закрыть подсказку (Esc)">Закрыть ✕</button></div>
+    <div class="help-panel-body" id="help-panel-body"></div>`;
+  document.body.appendChild(панель);
+  панель.querySelector(".help-panel-close").addEventListener("click", закрытьПодсказку);
+  панель.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); закрытьПодсказку(); } });
+  _подсказкаПанель = панель;
+  return панель;
+}
+function открытьПодсказку(значок) {
+  const текст = значок && значок.querySelector(".tip-body");
+  if (!текст) return;
+  const панель = панельПодсказки();
+  _подсказкаЗначок = значок;
+  панель.querySelector("#help-panel-body").textContent = (текст.textContent || "").trim();
+  панель.hidden = false;
+  значок.setAttribute("aria-expanded", "true");
+  значок.setAttribute("aria-controls", "help-panel");
+  панель.querySelector(".help-panel-close").focus({ preventScroll: true });
+}
+function закрытьПодсказку() {
+  const панель = _подсказкаПанель;
+  if (!панель || панель.hidden) return;
+  панель.hidden = true;
+  if (_подсказкаЗначок && _подсказкаЗначок.isConnected) {
+    _подсказкаЗначок.setAttribute("aria-expanded", "false");
+    try { _подсказкаЗначок.focus({ preventScroll: true }); } catch (e) { /* значок уже ушёл с экрана */ }
+  }
+  _подсказкаЗначок = null;
+}
+document.addEventListener("click", (e) => {
+  const значок = e.target && e.target.closest ? e.target.closest(".tip") : null;
+  if (значок && $main.contains(значок)) { e.preventDefault(); e.stopPropagation(); открытьПодсказку(значок); return; }
+  if (_подсказкаПанель && !_подсказкаПанель.hidden && !(e.target.closest && e.target.closest("#help-panel"))) закрытьПодсказку();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && _подсказкаПанель && !_подсказкаПанель.hidden) {
+    e.preventDefault(); e.stopPropagation(); закрытьПодсказку(); return;
+  }
+  if ((e.key === "Enter" || e.key === " ") && e.target && e.target.closest) {
+    const значок = e.target.closest(".tip");
+    if (значок && $main.contains(значок)) { e.preventDefault(); e.stopPropagation(); открытьПодсказку(значок); }
+  }
+}, true);
+window.addEventListener("hashchange", закрытьПодсказку);
+
 // Текущий вошедший пользователь (после входа по логину и паролю — решение 19.09.26).
 let me = null;
 let whoamiПредупреждали = false;   // предупреждение о ненайденном выборе — один раз на страницу
@@ -2392,7 +2455,7 @@ document.getElementById("change-password-btn")?.addEventListener("click", () => 
 // 2–3 минуты нарезок со своими экранами ERP и подписями, без голоса, на вымышленных людях и проектах. Пункт — в самом низу
 // блока «Вы работаете как», виден всем ролям. Файл лежит рядом с фронтом и отдаётся статикой; версия в адресе — та же
 // ступень, что у app.js, чтобы новый ролик не застрял в кэше.
-const ВИДЕО_КАК_ПОЛЬЗОВАТЬСЯ = "media/kak_polzovatsya.mp4?v=20261124mf1";
+const ВИДЕО_КАК_ПОЛЬЗОВАТЬСЯ = "media/kak_polzovatsya.mp4?v=20261205mf1";
 async function renderHelp() {
   $main.innerHTML = `
     <div class="doc-head"><h1>Как пользоваться</h1></div>
@@ -6397,19 +6460,14 @@ function одинСуперадминHtml(n) {
 // в вертикальную вкладку для супер-админа и назови Мониторинг RealTime»; у Планёрки так же). То, что меняется каждую минуту:
 // службы, распознавание, очередь, автозапуск. Данные обновляются сами каждые 30 секунд, пока страница открыта; ввод в поле
 // папки-приёмника обновление не перебивает.
-let _liveTimer = null;
 async function renderMonitoringRealtime() {
   $main.innerHTML = `<div class="doc-head"><h1>Мониторинг</h1>
       <span class="doc-head-meta" id="live-stamp">службы, распознавание, очередь, автозапуск — обновляется каждые 30 секунд</span></div>
     <div id="monitoring-panel" class="card empty-state">Загрузка…</div>`;
   await loadAndRenderMonitoring(renderMonitoringLive);
-  clearInterval(_liveTimer);
-  _liveTimer = setInterval(async () => {
-    if (currentRouteParts()[0] !== "live") { clearInterval(_liveTimer); return; }
-    const active = document.activeElement;
-    if (active && active.closest && active.closest("#monitoring-panel") && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) return;
-    try { _monitoringCache = await api("/project-status/monitoring", {}); renderMonitoringLive(); } catch (e) { /* следующая попытка через 30 с */ }
-  }, 30000);
+  // Автообновление точечное (P2.2, 05.12.2026): каждый блок сравнивается со своим прежним HTML и заменяется
+  // только изменившийся; ввод в поле папки обновление пропускает (см. обновитьМониторинг).
+  startMonitoringLive();
 }
 
 // Панель «Параметры системы» по образцу Планёрки (решение владельца 30.09.26: «все вкладки под Планёрку»,
@@ -7149,10 +7207,20 @@ function скоростьРаспознаванияHtml(строки) {
     <div class="speed-sub">По каждой записи: длина записи → расшифровка речи → опознание голоса (разделение и сверка с базой голосов) → всего. «нет замера» — запись распознана до 21.10.2026, время этапа тогда не записывалось.</div>${тело}</div>`;
 }
 
-function renderMonitoringLive() {
-  const $box = document.getElementById("monitoring-panel");
-  const m = _monitoringCache;
-  if (!$box || !m) return;
+// P2.1 UX-аудит 29.11 (05.12.2026, зеркало Планёрки): блок «Мониторинга» получает устойчивый id и класс раскладки.
+// Это и grid-сетка (карточки больше не стоят стопкой с margin), и адрес для точечного обновления.
+function сБлоком(html, id, cls = "") {
+  if (!html) return "";
+  const шаблон = document.createElement("template");
+  шаблон.innerHTML = html.trim();
+  const э = шаблон.content.firstElementChild;
+  if (!э) return "";
+  э.setAttribute("data-mon-block", id);
+  cls.split(/\s+/).filter(Boolean).forEach(c => э.classList.add(c));
+  return э.outerHTML;
+}
+
+function блокиМониторинга(m) {
   const wf = m.watch_folder || {};
   const списокСлужб = m.services_live || [];
   const живы = списокСлужб.filter(s => s.ok === true).length;
@@ -7172,13 +7240,14 @@ function renderMonitoringLive() {
   const строкиПробы = Array.isArray(проба.rows) ? проба.rows : [];
   const пробаКогда = Number(проба.at) > 0 ? new Date(Number(проба.at) * 1000) : null;
   const пробаСек = пробаКогда ? Math.max(0, Math.round((Date.now() - пробаКогда.getTime()) / 1000)) : null;
+  // P2.2 UX-аудит 29.11: возраст проверки — отдельным узлом data-mon-age. При точечном автообновлении
+  // одинаковый блок не перерисовывается, а его возраст увеличивается на месте.
   const пробаВремя = пробаСек === null ? "ещё не проверяли"
-    : пробаСек < 5 ? "проверено только что"
-      : `проверено ${пробаСек < 60 ? пробаСек + " с" : Math.round(пробаСек / 60) + " мин"} назад`;
+    : `проверено <span data-mon-age="${пробаСек}">${возрастТекстом(пробаСек)}</span> назад`;
   const проверитьСвязь = `<div class="mon-probe">
     <div class="mon-probe-head"><b>Связь с моделями</b>
       <button class="btn-sm" id="probe-now-btn">Проверить связь</button>
-      <span class="page-sub" style="margin:0">${esc(пробаВремя)} · фон опрашивает точки раз в 60 секунд, кнопка — сейчас</span></div>
+      <span class="page-sub" style="margin:0">${пробаВремя} · фон опрашивает точки раз в 60 секунд, кнопка — сейчас</span></div>
     ${проба.error ? `<div class="page-sub" style="margin:0 0 6px">Проверка не удалась: ${esc(проба.error)}</div>` : ""}
     ${строкиПробы.length ? monTable(строкиПробы.map(r => [r.name || "точка", monState(r.ok),
         esc(r.detail || (r.ok === true ? "ответила" : r.ok === false ? "нет ответа" : "не проверена"))]),
@@ -7265,8 +7334,9 @@ function renderMonitoringLive() {
       до ${Math.round(100 * ((r.reference_share || {})["видеокарта"] || 0.5))}% длительности записи (обычно около трети). Протокол нужен быстрее — приложите транскрипцию текстом.</div>`);
 
   const q = m.queues || {};
+  const norm = нормаКонфликтовHtml(q.conflicts_norm);
+  const superadmin = одинСуперадминHtml(q.superadmins);
   const queues = monSection("Очередь", `
-    ${нормаКонфликтовHtml(q.conflicts_norm)}${одинСуперадминHtml(q.superadmins)}
     <div class="mon-lead">Разные очереди — разные адресаты: карточки по содержанию разбирает тот, кто ведёт встречи; технические сообщения — только супер-администратор.</div>
     ${monTable([
       ["Карточки «Конфликтов»", `ждут решения ${q.conflicts_open}`, `за сутки решено ${q.conflicts_resolved_day} · <a href="#razbor">разобрать</a>`],
@@ -7291,35 +7361,207 @@ function renderMonitoringLive() {
   const подВопросомСтрока = m.under_question
     ? `<div class="card" id="uq-monitor-line">Задачи под вопросом: <b>${m.under_question}</b> — <a href="#razbor/tasks">открыть «Разбор»</a></div>`
     : `<div class="mon-lead" id="uq-monitor-line">Задачи под вопросом: нет</div>`;
-  $box.innerHTML = подВопросомСтрока + скоростьРаспознаванияHtml(r.speed) +
-    monLead("Что меняется каждый час: службы (проверка соединением), распознавание записи, очередь одной строкой, автозапуск. Реже меняющееся — на «Диск и доступы», предметное — на «Состояние базы». Порядок точек в строке модели — порядок подхвата: основная работает, запасные берутся по очереди, если она недоступна.") +
-    monSection("Службы", сводкаСлужб + services + проверитьСвязь, `Москва ${m.now_msk || ""}`) +
-    monSection("Настройки приёма", `<div class="page-sub">Изменение влияет на обработку записей: смена пути поллера и интервала обхода. Службы выше — только наблюдение, настройка приёма вынесена сюда (UX-аудит 29.11, вариант A, зеркало Планёрки/ERP).</div>` + folderForm) +
-    recognition + queues + autorun +
+  // Короткие блоки — по половине строки, широкие (таблицы, службы, распознавание, очередь) — во всю строку.
+  // Сетка с row dense сама ставит пары коротких рядом, даже если между ними в порядке данных стоит широкий блок.
+  return [
+    { id: "uq", html: сБлоком(подВопросомСтрока, "uq", "mon-half") },
+    { id: "speed", html: сБлоком(скоростьРаспознаванияHtml(r.speed), "speed", "mon-wide") },
+    { id: "lead", html: сБлоком(monLead("Что меняется каждый час: службы (проверка соединением), распознавание записи, очередь одной строкой, автозапуск. Реже меняющееся — на «Диск и доступы», предметное — на «Состояние базы». Порядок точек в строке модели — порядок подхвата: основная работает, запасные берутся по очереди, если она недоступна."), "lead", "mon-wide") },
+    { id: "services", html: сБлоком(monSection("Службы", сводкаСлужб + services + проверитьСвязь, `Москва ${m.now_msk || ""}`), "services", "mon-wide") },
+    { id: "intake", html: сБлоком(monSection("Настройки приёма", `<div class="page-sub">Изменение влияет на обработку записей: смена пути поллера и интервала обхода. Службы выше — только наблюдение, настройка приёма вынесена сюда (UX-аудит 29.11, вариант A, зеркало Планёрки/ERP).</div>` + folderForm), "intake", "mon-wide") },
+    { id: "recognition", html: сБлоком(recognition, "recognition", "mon-wide") },
+    { id: "norm", html: сБлоком(norm, "norm", "mon-half") },
+    { id: "superadmin", html: сБлоком(superadmin, "superadmin", "mon-half") },
+    { id: "queues", html: сБлоком(queues, "queues", "mon-wide") },
+    // Пара «суперадмин один» + «Автозапуск» стоит рядом, когда строка есть; без неё автозапуск — во всю строку,
+    // чтобы не оставлять пустую половину.
+    { id: "autorun", html: сБлоком(autorun, "autorun", superadmin ? "mon-half" : "mon-wide") },
     // Стоимость модели (15.10.26): сегодня / 7 / 30 дней; разбивка по встречам и точкам — на вкладке «Расход».
-    monSection("Стоимость модели", стоимостьМоделиHtml(m.llm_cost, false, "Встреча")
-      + `<div class="page-sub">По встречам, моделям и точкам — <a href="#system/cost">«Параметры системы» → «Расход»</a>.</div>`);
+    { id: "cost", html: сБлоком(monSection("Стоимость модели", стоимостьМоделиHtml(m.llm_cost, false, "Встреча")
+      + `<div class="page-sub">По встречам, моделям и точкам — <a href="#system/cost">«Параметры системы» → «Расход»</a>.</div>`), "cost", "mon-wide") },
+  ].filter(б => б.html);
 
+}
+
+// --- P2.2 UX-аудит 29.11 (05.12.2026, зеркало Планёрки): точечное автообновление «Мониторинга» ---------------
+// Каждые 30 с приходит тот же /project-status/monitoring, но страница не перерисовывается целиком: каждый блок
+// сравнивается со своим прежним HTML, и заменяется только изменившийся. Неизменные блоки остаются в DOM — фокус,
+// выделение текста, раскрытые details и прокрутка таблиц не сбрасываются. Возраст проверки обновляется на месте.
+// Ввод в поле папки и выделенный текст обновление пропускает.
+let _monTimer = null;
+let _monLastRefresh = 0;
+
+function возрастТекстом(сек) {
+  const n = Math.max(0, Math.round(Number(сек) || 0));
+  return n < 60 ? `${n} с` : `${Math.round(n / 60)} мин`;
+}
+
+// Сравнение «как в данных», без украшений живого DOM: обёртка прокрутки таблиц, ширины колонок, свёрнутые
+// строки «Показать все», открытые details и часы появляются после отрисовки — их не считаем изменением содержимого.
+function нормализованнаяКопия(html) {
+  const шаблон = document.createElement("template");
+  шаблон.innerHTML = String(html || "");
+  const корень = шаблон.content.firstElementChild;
+  if (!корень) return "";
+  корень.querySelectorAll(".table-scroll").forEach(обёртка => {
+    const родитель = обёртка.parentNode;
+    while (обёртка.firstChild) родитель.insertBefore(обёртка.firstChild, обёртка);
+    обёртка.remove();
+  });
+  корень.querySelectorAll("tr.more-row, tr.collapse-row, .more-sticky, .list-more, .list-collapse").forEach(э => э.remove());
+  корень.querySelectorAll("[hidden]").forEach(э => э.removeAttribute("hidden"));
+  корень.querySelectorAll("[style]").forEach(э => {
+    const остаток = (э.getAttribute("style") || "").split(";")
+      .map(s => s.trim()).filter(Boolean)
+      .filter(s => !/^(width|table-layout)\s*:/i.test(s));
+    if (остаток.length) э.setAttribute("style", остаток.join("; "));
+    else э.removeAttribute("style");
+  });
+  корень.querySelectorAll("input").forEach(э => { э.removeAttribute("checked"); э.removeAttribute("indeterminate"); });
+  корень.querySelectorAll("details[open]").forEach(э => э.removeAttribute("open"));
+  // Часы «Москва дд.мм.гггг чч:мм» и возраст проверки меняются сами — не повод заменять блок.
+  корень.querySelectorAll(".mon-chip").forEach(э => { if (/^Москва /.test(э.textContent || "")) э.textContent = "Москва …"; });
+  корень.querySelectorAll("[data-mon-age]").forEach(э => { э.removeAttribute("data-mon-age"); э.textContent = ""; });
+  return корень.outerHTML;
+}
+function подписьБлока(html) {
+  return нормализованнаяКопия(html).replace(/Данные на [^<]*/g, "Данные на …");
+}
+function сохранитьСостояниеМониторинга(эл) {
+  return {
+    details: [...эл.querySelectorAll("details")].map(d => d.open),
+    scrolls: [...эл.querySelectorAll(".table-scroll")].map(s => [s.scrollTop, s.scrollLeft]),
+  };
+}
+function вернутьСостояниеМониторинга(эл, с) {
+  [...эл.querySelectorAll("details")].forEach((d, i) => { if (с.details[i] != null) d.open = с.details[i]; });
+  [...эл.querySelectorAll(".table-scroll")].forEach((s, i) => {
+    const v = с.scrolls[i];
+    if (v) { s.scrollTop = v[0]; s.scrollLeft = v[1]; }
+  });
+}
+function описаниеФокусаМониторинга(эл) {
+  return {
+    tag: эл.tagName, id: эл.id || "", resume: эл.dataset.resumeJob || "",
+    text: (эл.textContent || "").trim().replace(/\s+/g, " ").slice(0, 60),
+    selection: typeof эл.selectionStart === "number" ? [эл.selectionStart, эл.selectionEnd] : null,
+  };
+}
+function найтиФокусМониторинга(о) {
+  if (о.id) { const э = document.getElementById(о.id); if (э) return э; }
+  if (о.resume) { const э = document.querySelector(`#monitoring-panel [data-resume-job="${о.resume}"]`); if (э) return э; }
+  return [...document.querySelectorAll(`#monitoring-panel ${о.tag.toLowerCase()}`)]
+    .find(э => (э.textContent || "").trim().replace(/\s+/g, " ").slice(0, 60) === о.text) || null;
+}
+function обновитьМониторинг(m) {
+  const t0 = performance.now();
+  const активный = document.activeElement;
+  const фокусВнутри = !!(активный && активный.closest && активный.closest("#monitoring-panel"));
+  if (фокусВнутри && /^(INPUT|TEXTAREA|SELECT)$/.test(активный.tagName)) return null;
+  const выделение = window.getSelection();
+  if (выделение && !выделение.isCollapsed && выделение.anchorNode && $main.contains(выделение.anchorNode)) return null;
+  const фокус = фокусВнутри ? описаниеФокусаМониторинга(активный) : null;
+  const y = window.scrollY;
+  const новые = блокиМониторинга(m);
+  const ids = new Set(новые.map(б => б.id));
+  // Блок, которого больше нет в данных (например, строка «суперадмин один»), убираем.
+  document.querySelectorAll("#monitoring-panel [data-mon-block]").forEach(э => {
+    if (!ids.has(э.dataset.monBlock)) э.remove();
+  });
+  const заменённые = new Set();
+  let заменено = 0, пропущено = 0, предыдущий = null;
+  for (const б of новые) {
+    const старый = document.querySelector(`#monitoring-panel [data-mon-block="${б.id}"]`);
+    const шаблон = document.createElement("template");
+    шаблон.innerHTML = б.html;
+    const новый = шаблон.content.firstElementChild;
+    if (!старый) {
+      // Блок появился впервые — вставляем на его место в порядке данных.
+      if (предыдущий) предыдущий.after(новый);
+      else document.getElementById("monitoring-panel").prepend(новый);
+      заменённые.add(б.id);
+      заменено++;
+      предыдущий = новый;
+      continue;
+    }
+    // Вводную строку «Что меняется каждый час» system.js переносит в подсказку у заголовка и помечает
+    // mon-lead-tip/hidden. Её текст не зависит от данных — не заменяем, иначе каждый цикл снимал бы пометку.
+    if (б.id === "lead" || подписьБлока(старый.outerHTML) === подписьБлока(б.html)) {
+      пропущено++;
+      предыдущий = старый;
+      continue;
+    }
+    const состояние = сохранитьСостояниеМониторинга(старый);
+    старый.replaceWith(новый);
+    // Украшения таблиц (обёртка прокрутки, ширины колонок, свёртка) обычно ставит общий наблюдатель
+    // через 150 мс; здесь они нужны сразу — иначе некуда вернуть прокрутку таблицы.
+    обеспечитьПрокруткуТаблиц(новый);
+    свернутьДлинныеТаблицы(новый);
+    свернутьДлинныеСписки(новый);
+    вернутьСостояниеМониторинга(новый, состояние);
+    заменённые.add(б.id);
+    заменено++;
+    предыдущий = новый;
+  }
+  // Возраст проверки в неизменённых блоках увеличиваем на прошедшие секунды (в заменённых он уже новый).
+  const прошло = _monLastRefresh ? Math.max(1, Math.round((Date.now() - _monLastRefresh) / 1000)) : 30;
+  document.querySelectorAll("#monitoring-panel [data-mon-age]").forEach(э => {
+    const ид = э.closest("[data-mon-block]")?.dataset.monBlock;
+    if (заменённые.has(ид)) return;
+    const n = (Number(э.dataset.monAge) || 0) + прошло;
+    э.dataset.monAge = String(n);
+    э.textContent = возрастТекстом(n);
+  });
+  // Новым узлам — их обработчики (старые ушли вместе с заменённым блоком).
+  const что = { probe: false, folder: false, interval: false, resume: false, autorun: false, system: false };
+  if (заменённые.has("services")) что.probe = true;
+  if (заменённые.has("intake")) { что.folder = true; что.interval = true; }
+  if (заменённые.has("recognition")) что.resume = true;
+  if (заменённые.has("autorun")) что.autorun = true;
+  if (заменённые.has("queues")) что.system = true;
+  привязатьДействияМониторинга(что);
+  let фокусВернули = false;
+  if (фокус) {
+    const э = найтиФокусМониторинга(фокус);
+    if (э) {
+      try {
+        э.focus({ preventScroll: true });
+        if (фокус.selection && э.setSelectionRange) э.setSelectionRange(фокус.selection[0], фокус.selection[1]);
+        фокусВернули = true;
+      } catch (e) { /* элемент сменил вид — фокус не критичен */ }
+    }
+  }
+  window.scrollTo(0, y);
+  _monLastRefresh = Date.now();
+  const итог = { at: _monLastRefresh, ms: Math.round((performance.now() - t0) * 10) / 10,
+    blocks: новые.length, replaced: заменено, unchanged: пропущено, focus: фокусВернули, focusWasInside: фокусВнутри };
+  window.__uxp2LastRefresh = итог;
+  return итог;
+}
+
+function привязатьДействияМониторинга(что = {}) {
+  const о = Object.assign({ probe: true, folder: true, interval: true, resume: true, autorun: true, system: true }, что);
   // «Вернуть в распознавание» со строки контроля (решение владельца 12.10.26) — то же решение, что
   // карточка «Распознать» в «Разборе», но там, где человек видит состояние записи.
-  document.querySelectorAll("[data-resume-job]").forEach(btn =>
+  if (о.resume) document.querySelectorAll("#monitoring-panel [data-resume-job]").forEach(btn =>
     btn.addEventListener("click", вернутьВРаспознавание));
-  document.getElementById("autorun-toggle-btn")?.addEventListener("click", async (e) => {
+  if (о.autorun) document.getElementById("autorun-toggle-btn")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;          // после await currentTarget = null (хаос-тест 02.10.26)
+    const a = (_monitoringCache && _monitoringCache.autorun) || {};
     btn.disabled = true;
     try {
       await api("/project-status/autorun", { method: "POST", json: { enabled: !a.enabled } });
       await loadAndRenderMonitoring(renderMonitoringLive);
-    } catch (err) { toast(err.message, true); e.currentTarget.disabled = false; }
+    } catch (err) { toast(err.message, true); btn.disabled = false; }
   });
-  document.getElementById("open-system-tab")?.addEventListener("click", (e) => {
+  if (о.system) document.getElementById("open-system-tab")?.addEventListener("click", (e) => {
     e.preventDefault();
     // Живая панель — своя страница «Мониторинг RealTime» (02.10.26): сообщения — на «Параметрах системы», вкладка открывается сразу.
     if (document.getElementById("mon-tab-errors")) { document.getElementById("mon-tab-errors").click(); return; }
     try { sessionStorage.setItem("openSystemErrors", "1"); } catch (err) { /* без памяти — откроется первая вкладка */ }
     location.hash = "system";
   });
-  document.getElementById("probe-now-btn")?.addEventListener("click", async (e) => {
+  if (о.probe) document.getElementById("probe-now-btn")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
     btn.textContent = "Проверяю…";
@@ -7333,17 +7575,17 @@ function renderMonitoringLive() {
         : `Проверено точек: ${строки.length} · живы ${живы}${молчат ? ` · без ответа ${молчат}` : ""}`,
         ответ.ok === false || молчат > 0);
       _monitoringCache = await api("/project-status/monitoring", {});
-      renderMonitoringLive();
+      обновитьМониторинг(_monitoringCache);
     } catch (err) {
       toast(err.message, true);
       btn.disabled = false;
       btn.textContent = "Проверить связь";
     }
   });
-  document.getElementById("watch-folder-btn")?.addEventListener("click", () => changeWatchFolder());
+  if (о.folder) document.getElementById("watch-folder-btn")?.addEventListener("click", () => changeWatchFolder());
   // Интервал обхода — прямое действие, без пароля и подтверждения: в отличие от пути, ошибка здесь
   // ничего не разрушает (поллер пройдёт папку раньше или позже) и правится тем же полем (владелец 09.10.26).
-  document.getElementById("watch-interval-btn")?.addEventListener("click", async (e) => {
+  if (о.interval) document.getElementById("watch-interval-btn")?.addEventListener("click", async (e) => {
     const поле = document.getElementById("watch-interval-input");
     const сырое = (поле?.value || "").trim();
     const секунд = сырое ? Number(сырое) : null;
@@ -7367,6 +7609,36 @@ function renderMonitoringLive() {
     }
   });
 }
+
+function renderMonitoringLive() {
+  const $box = document.getElementById("monitoring-panel");
+  const m = _monitoringCache;
+  if (!$box || !m) return;
+  $box.className = "mon-grid";
+  $box.innerHTML = блокиМониторинга(m).map(б => б.html).join("");
+  _monLastRefresh = Date.now();
+  привязатьДействияМониторинга();
+}
+
+function startMonitoringLive() {
+  clearInterval(_monTimer);
+  _monTimer = null;
+  if (!location.hash.startsWith("#live")) return;
+  _monTimer = setInterval(async () => {
+    if (!location.hash.startsWith("#live")) { clearInterval(_monTimer); _monTimer = null; return; }
+    if (document.hidden) return;
+    try {
+      const m = await api("/project-status/monitoring", {});
+      if (!location.hash.startsWith("#live")) return;
+      обновитьМониторинг(m);
+    } catch (e) { /* следующая попытка через 30 с */ }
+  }, 30000);
+}
+window.__uxp2ApplyMonitoring = обновитьМониторинг;
+window.__uxp2RefreshMonitoring = async () => {
+  const m = await api("/project-status/monitoring", {});
+  return обновитьМониторинг(m);
+};
 
 // Смена папки-приёмника в два шага (по образцу Планёрки): проверка пути на сервере → показ, что в папке
 // лежит и что заберёт первый проход → подтверждение повтором пути. Всё решает сервер, здесь только диалог.
