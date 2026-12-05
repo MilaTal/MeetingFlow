@@ -119,8 +119,8 @@ th { background: var(--surface); color: var(--text-muted); font-weight: 500; }
 .sidebar #mode-switch-testing { display: none !important; }
 
 /* «Конфликты» — очередь строками (conflicts.js) */
-#conflicts-list .cf-row { display: grid; grid-template-columns: 26px minmax(0, 1fr); column-gap: 10px; border: none; border-bottom: 1px solid var(--reg-line);
-  border-radius: 0; margin: 0; padding: 12px 4px; background: var(--surface); }
+#conflicts-list .cf-row { display: grid; grid-template-columns: var(--cf-cols, 26px minmax(0, 1fr)); column-gap: var(--cf-gap, 10px);
+  border: none; border-bottom: 1px solid var(--reg-line); border-radius: 0; margin: 0; padding: 12px 4px; background: var(--surface); }
 #conflicts-list .cf-row > *:not(.cf-ico) { grid-column: 2; }
 #conflicts-list .cf-ico { grid-column: 1; grid-row: 1 / span 6; color: var(--text-muted); padding-top: 2px; }
 #conflicts-list .cf-row b { font-size: 14.5px; font-weight: 500; }
@@ -573,7 +573,11 @@ details.feed-archive > summary.feed-section { cursor: pointer; }
    если таблица шире экрана и прокручивается вбок внутри обёртки. Плашка видна только на узком, строка — только на широком. */
 .more-sticky { display: none; }
 @media (max-width: 767px) {
-  .list-more, .more-sticky { position: sticky; bottom: 0; z-index: 5; background: var(--surface); box-shadow: 0 -1px 0 var(--border); }
+  /* P2 UX-аудит 29.11 (05.12.2026, зеркало Планёрки): у «Разбора» в каждом раскрытом виде своя строка .list-more;
+     несколько sticky-плашек одновременно прилипали к низу и налезали друг на друга и на карточки (замер 700:
+     три пересечения высотой 53 px). Липкой остаётся ОДНА плашка .more-sticky под таблицей; строки групп — в потоке. */
+  .more-sticky { position: sticky; bottom: 0; z-index: 5; background: var(--surface); box-shadow: 0 -1px 0 var(--border); }
+  .list-more { position: static; z-index: auto; background: none; box-shadow: none; }
   .more-sticky { display: block; text-align: center; padding: 12px 8px; }
   /* #reg-list .task-table tr (узкий экран) задаёт строкам display — селектор сильнее */
   tr.more-row, #reg-list .task-table tr.more-row { display: none; }
@@ -650,9 +654,19 @@ details.feed-archive > summary.feed-section { cursor: pointer; }
 #proto-list .proto-acts { display: inline-flex; gap: 14px; }
 #proto-list .proto-acts a { color: var(--text); text-decoration: underline; text-decoration-color: #d4d4d8; text-underline-offset: 3px; }
 #proto-list .proto-acts a:hover { text-decoration-color: var(--accent); }
-#proto-list .proto-label { color: var(--text); }
+#proto-list .proto-label { color: var(--text); min-width: 0; overflow-wrap: anywhere; }
 #proto-list .proto-tasks { margin-left: auto; text-align: right; }
 .feed-future { margin-top: 12px; }
+/* P2.1 UX-аудит 29.11 (05.12.2026): на узком экране строка встречи — grid-карточка с явными местами, а не
+   flex-wrap: дата и «задач N» в первой строке, месяц/название/состояние — своими строками. Пересечений
+   «действие поверх текста» по построению нет; длинное название переносится, а не вылезает за край. */
+@media (max-width: 767px) {
+  #proto-list .proto-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; align-items: baseline; }
+  #proto-list .proto-month { grid-column: 1 / -1; }
+  #proto-list .proto-date { grid-column: 1; min-width: 0; }
+  #proto-list .proto-tasks { grid-column: 2; grid-row: 1; margin-left: 0; text-align: right; }
+  #proto-list .proto-label, #proto-list .proto-state { grid-column: 1 / -1; }
+}
 @media (max-width: 767px) { #proto-list .proto-month { flex-basis: 100%; } #proto-list .proto-month:empty { display: none; } }
 
 /* «Модели»: выбранная (основная) строка цепочки — контрастнее (владелец 15.10.26: «более контрастной сделать выбранную строку,
@@ -723,7 +737,11 @@ details.feed-archive > summary.feed-section { cursor: pointer; }
    шаг 3; тихое закрытие — без подложки, 13,5, отступ 22. Ниже 1100 px столбец под описанием.
    Ловушки Планёрки: grid !important перебивал hidden (свёртка не прятала строки) — [hidden] отдельно; правила шрифта
    кнопок — мимо значков .ri (у них подпись спрятана, общий размер проявлял текст «Удалить»). */
-#conflicts-list .cf-row.conflict-card { display: grid !important; grid-template-columns: 24px minmax(0, 600px) 300px; column-gap: 32px;
+/* P2.1 UX-аудит 29.11 (05.12.2026, зеркало Планёрки): одна декларация сетки на оба списка. Колонки — в переменной
+   --cf-cols, просвет — в --cf-gap. Раньше у строки «Конфликтов» и «Реестра решений» было по собственной
+   grid-template-columns, и правка одной стороны рассинхронизировала списки (налезание колонок). Теперь источник один. */
+:is(#conflicts-list, #decisions-list) { --cf-cols: 24px minmax(0, 600px) 300px; --cf-gap: 32px; }
+#conflicts-list .cf-row.conflict-card { display: grid !important; grid-template-columns: var(--cf-cols); column-gap: var(--cf-gap);
   justify-content: start; align-items: start; padding-right: 0; }
 #conflicts-list .cf-row.conflict-card[hidden] { display: none !important; }
 #conflicts-list .cf-row > .cf-main { grid-column: 2; min-width: 0; }
@@ -743,8 +761,13 @@ details.feed-archive > summary.feed-section { cursor: pointer; }
 #conflicts-list .cf-act .cf-act-icons { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
 .cf-close-all-row { display: flex; justify-content: flex-end; padding: 4px 16px 8px; }
 @media (max-width: 1100px) {
-  #conflicts-list .cf-row.conflict-card { grid-template-columns: 24px minmax(0, 1fr); }
-  #conflicts-list .cf-row > .cf-act { grid-column: 2; width: 100%; max-width: 420px; margin-top: 8px; }
+  :is(#conflicts-list, #decisions-list) { --cf-cols: 24px minmax(0, 1fr); --cf-gap: 12px; }
+  /* P2.4 UX-аудит 29.11: контролы решения — не столбиком во всю ширину, а сеткой 2×N под описанием. Каждый
+     контрол в своей ячейке; наложения невозможны по построению. */
+  :is(#conflicts-list, #decisions-list) .cf-row > .cf-act { grid-column: 2; width: 100%; max-width: none; margin-top: 8px;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; align-items: start; }
+  :is(#conflicts-list, #decisions-list) .cf-act > .cf-dismiss,
+  :is(#conflicts-list, #decisions-list) .cf-act > .cf-dismiss + .cf-dismiss { margin-top: 0; }
 }
 #conflicts-list .cf-row.conflict-card { font-size: 15.5px; }   /* ch сетки — от текста описания: 68ch ≈ 76 знаков, как у Планёрки */
 #conflicts-list .cf-main :is(div, b, .page-sub) { font-size: 15.5px !important; }   /* сильнее правила «прохода 3» (13,5) */
@@ -755,7 +778,7 @@ details.feed-archive > summary.feed-section { cursor: pointer; }
    600 px на обеих страницах (в знаках она зависела от шрифта строки и расходилась); у списка нет своих полей (как у «Конфликтов»),
    иначе столбец действий съезжал. */
 :is(#conflicts-list, #decisions-list).card { padding: 0; }
-#decisions-list .cf-row.conflict-card { display: grid !important; grid-template-columns: 24px minmax(0, 600px) 300px; column-gap: 32px;
+#decisions-list .cf-row.conflict-card { display: grid !important; grid-template-columns: var(--cf-cols); column-gap: var(--cf-gap);
   justify-content: start; align-items: start; padding: 12px 16px; font-size: 15.5px; border: 0; border-bottom: 1px solid var(--reg-line); }
 #decisions-list .cf-row.conflict-card[hidden] { display: none !important; }
 #decisions-list .cf-ico { color: var(--text-muted); padding-top: 2px; }
@@ -767,10 +790,7 @@ details.feed-archive > summary.feed-section { cursor: pointer; }
   background: var(--accent-soft) !important; color: var(--text) !important; font-size: 14px !important; font-weight: 400; line-height: 1.35; }
 #decisions-list .cf-act > .btn-sm:hover, #decisions-list .cf-act > .btn-sm:focus-visible { background: var(--field-bg-hover) !important; }
 .dec-head { display: flex; align-items: center; gap: 6px; margin: 4px 0 10px; font-size: 15.5px; }
-@media (max-width: 1100px) {
-  #decisions-list .cf-row.conflict-card { grid-template-columns: 24px minmax(0, 1fr); }
-  #decisions-list .cf-row > .cf-act { grid-column: 2; width: 100%; max-width: 420px; margin-top: 8px; }
-}
+/* На ≤1100 сетка колонок и контролы решения — общим правилом выше (--cf-cols / .cf-act). */
 /* строка без кнопок — описание до края кнопок соседних строк: 600 + 32 + 300 (Планёрка cdb0a3f: «как в одном окне») */
 :is(#conflicts-list, #decisions-list) .cf-row:not(:has(> .cf-act)) > .cf-main { grid-column: 2 / 4; }
 
