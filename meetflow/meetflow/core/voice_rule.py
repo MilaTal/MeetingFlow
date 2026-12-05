@@ -37,6 +37,11 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+try:                                    # быстрый путь отбора эталона; без numpy — чистый Python
+    import numpy as _np
+except ImportError:                     # pragma: no cover - окружение без numpy
+    _np = None
+
 POROG = 0.65          # косинус центра говорящего к центру человека — ФИО ставится (решение владельца 17.10.26)
 OTRYV = 0.10          # отрыв от второго кандидата
 PODSKAZKA = 0.55      # нижняя граница подсказки «вероятно, …» (по itog_1710.json, см. выше)
@@ -152,10 +157,153 @@ def _unpack(blob: bytes) -> list[float]:
     return list(struct.unpack(f"<{len(blob) // 4}f", blob))
 
 
+# Хранение эталона (P2-4, 05.12.2026, слово владелицы: кап ~20–30 + дедуп 0.90, редкие сохранить).
+#
+# Лучшие практики speaker verification (NIST SRE21, Azure/AWS Voice ID, pyannoteAI, GE2E и обзоры
+# enrollment retention) сходятся: отдача от новых отпечатков убывает после ~10–20 РАЗНООБРАЗНЫХ,
+# почти-дубли ценности не добавляют, а бесконечное накопление раздувает хранилище, замедляет пересчёт
+# центра и ломает калибровку порогов. Поэтому хранимый эталон человека — не «все принятые отпечатки»,
+# а компактный набор: дедуп почти-дублей (cos ≥ VOICE_ETALON_DUP, по умолчанию 0.90) и кап
+# VOICE_ETALON_CAP (30). Кап добирается ГИБРИДНО: VOICE_ETALON_FAR (10) самых далёких от выбранных
+# (разные дни/каналы/микрофоны — устойчивость к дрейфу) + остальные ближайшие к центру (ядро голоса).
+# Гибрид выбран по замеру 05.12.2026 на 105 кластерах с решениями оператора: точность решений 97,9 %
+# (как было), полнота 50,0 % против 44,6 %, ложных 0; чистый farthest дал 93,2 % (2 ложных), чистый
+# closest — 97,7 % и 46,7 %, кап 20 — 97,5 % и 42,4 %. Дрейф центра у гибрида: минимум 0,979,
+# ниже 0,99 у 4 из 48 людей; редкие (1–2 отпечатка) не трогаются вовсе.
+#
+# Данные НЕ удаляются: отбор идёт при чтении базы, поэтому он обратим одной переменной
+# (VOICE_ETALON_DIVERSITY=off) и не мешает «Разбору голосов» видеть все строки. Физическое удаление
+# отсеянных строк дало бы ~0,4 МБ из 14,8 МБ — не стоит потери доказательств и обратимости.
+_ETALON_DUP = float(os.environ.get("VOICE_ETALON_DUP", "0.90"))
+_ETALON_DIVERSITY = os.environ.get("VOICE_ETALON_DIVERSITY", "on").strip().lower() not in ("off", "0", "false", "нет")
+_ETALON_MIN_KEEP = 2          # редкого человека (1–2 отпечатка) не обрезаем никогда
+
+
+def _целое_окружения(имя: str, умолчание: int, низ: int, верх: int) -> int:
+    raw = (os.environ.get(имя) or "").strip()
+    if not raw:
+        return умолчание
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise NastroykaNeTa(f"настройка {имя} = «{raw}» — не целое; отбор эталона не применён") from exc
+    if not низ <= value <= верх:
+        raise NastroykaNeTa(f"настройка {имя} = {value} — должна быть от {низ} до {верх}; отбор эталона не применён")
+    return value
+
+
+def nastroyki_otbora() -> dict:
+    """Кап, дедуп и число «дальних» отпечатков. Читаются при каждом опознании — перезапуск не нужен."""
+    if not _ETALON_DIVERSITY:
+        return {"on": False, "cap": 0, "dup": _ETALON_DUP, "far": 0, "min_keep": _ETALON_MIN_KEEP}
+    cap = _целое_окружения("VOICE_ETALON_CAP", 30, 0, 1000)
+    far = _целое_окружения("VOICE_ETALON_FAR", 10, 0, 1000)
+    dup = _ETALON_DUP
+    if not 0.0 < dup < 1.0:
+        raise NastroykaNeTa(f"настройка VOICE_ETALON_DUP = {dup} — должна быть больше 0 и меньше 1; "
+                            "отбор эталона не применён")
+    return {"on": True, "cap": cap, "dup": dup, "far": far, "min_keep": _ETALON_MIN_KEEP}
+
+
+def _отбор_индексов(vectors: list[list[float]], cap: int, dup: float, far: int,
+                    min_keep: int = _ETALON_MIN_KEEP) -> list[int]:
+    """Индексы хранимого эталона: дедуп почти-дублей, затем гибридный кап «ближние + дальние».
+
+    Порядок детерминирован: при равных косинусах выигрывает меньший индекс. Редкие наборы (≤ min_keep)
+    не трогаются; после дедупа набор не становится меньше min_keep.
+    """
+    n = len(vectors)
+    if n <= max(1, min_keep):
+        return list(range(n))
+    ширина = len(vectors[0])
+    if any(len(v) != ширина for v in vectors):
+        raise BazaNeTa("отпечатки разной длины в одном наборе — сняты разными моделями; отбор эталона не выполнен")
+    if _np is not None:
+        mat = _np.asarray(vectors, dtype=_np.float64)
+        if not bool(_np.all(_np.isfinite(mat))):     # битый вектор — считаем как раньше, чистым Python
+            mat = None
+    else:
+        mat = None
+    if mat is not None:
+        norms = _np.linalg.norm(mat, axis=1)
+        norms[norms == 0] = 1.0
+        mat = mat / norms[:, None]
+        center = mat.mean(axis=0)
+        norm = float(_np.linalg.norm(center))
+        center = center / norm if norm else center
+        порядок = [int(i) for i in _np.argsort(-(mat @ center), kind="stable")]
+        kept: list[int] = []
+        kept_mat = None
+        for i in порядок:
+            if kept_mat is None:
+                kept.append(i)
+                kept_mat = mat[i:i + 1]
+            elif float(_np.max(kept_mat @ mat[i])) < dup:
+                kept.append(i)
+                kept_mat = _np.vstack([kept_mat, mat[i]])
+        if len(kept) < min_keep:
+            for i in порядок:
+                if i not in kept:
+                    kept.append(i)
+                if len(kept) >= min_keep:
+                    break
+        if cap and len(kept) > cap:
+            far = max(0, min(far, cap - 1))
+            chosen = kept[:cap - far]
+            rest = kept[cap - far:]
+            if rest:
+                maxsim = _np.max(mat[rest] @ mat[chosen].T, axis=1)
+                while rest and len(chosen) < cap:
+                    pos = int(_np.argmin(maxsim))          # наименьшая близость к выбранным = самый дальний
+                    j = rest.pop(pos)
+                    chosen.append(j)
+                    maxsim = _np.delete(maxsim, pos)
+                    if rest:
+                        maxsim = _np.maximum(maxsim, mat[rest] @ mat[j])
+            kept = chosen
+        return sorted(kept)
+    units = [_unit(v) for v in vectors]
+    center = centr(vectors)
+    порядок = sorted(range(n), key=lambda i: (-_cos(units[i], center), i))
+    kept = []
+    for i in порядок:
+        if not kept:
+            kept.append(i)
+        elif all(_cos(units[i], units[j]) < dup for j in kept):
+            kept.append(i)
+    if len(kept) < min_keep:                       # редкого не обрезаем даже при почти-дублях
+        for i in порядок:
+            if i not in kept:
+                kept.append(i)
+            if len(kept) >= min_keep:
+                break
+    if cap and len(kept) > cap:
+        far = max(0, min(far, cap - 1))
+        chosen = kept[:cap - far]                  # kept уже отсортирован «сначала ближние к центру»
+        rest = kept[cap - far:]
+        while rest and len(chosen) < cap:           # farthest-point: min по максимальной близости к выбранным
+            j = min(rest, key=lambda i: max(_cos(units[i], units[k]) for k in chosen))
+            chosen.append(j)
+            rest.remove(j)
+        kept = chosen
+    return sorted(kept)
+
+
+def _разнообразие(vectors: list[list[float]]) -> list[list[float]]:
+    """Хранимый эталон человека: без почти-дублей, не больше капа, с сохранением разнообразия.
+
+    Данные не удаляются — это отбор при чтении. `VOICE_ETALON_DIVERSITY=off` возвращает всё как прежде."""
+    if not _ETALON_DIVERSITY or len(vectors) < 2:
+        return vectors
+    settings = nastroyki_otbora()
+    индексы = _отбор_индексов(vectors, settings["cap"], settings["dup"], settings["far"], settings["min_keep"])
+    return [vectors[i] for i in индексы]
+
+
 # ------------------------------------------------------------------------------------------ база
 
 def etalony(path) -> tuple[dict[str, list[float]], dict]:
-    """Центры подтверждённых людей из базы голосов — {ФИО: центр} и сводка {lyudey, otpechatkov, path}.
+    """Центры подтверждённых людей из базы голосов — {ФИО: центр} и сводка {lyudey, otpechatkov, otbor, path}.
 
     База открывается только на чтение. Не та база — `BazaNeTa` со словами, что не так."""
     if path is None or not str(path).strip():
@@ -210,7 +358,10 @@ def etalony(path) -> tuple[dict[str, list[float]], dict]:
             raise BazaNeTa(f"в базе голосов нет отпечатков, подтверждённых на слух ({not_etalon} шт. других — по метке "
                            "ВКС или кодом, в эталон они не идут); опознавать не по чему — нужна база «на слух»")
         raise BazaNeTa("в базе голосов нет подтверждённых людей с отпечатками — опознавать не по чему")
-    centry = {name: centr(vectors) for name, vectors in by_person.items()}
+    # Отбор хранимого эталона (P2-4): дедуп 0.90 + кап 30 «ближние + дальние». Центр считаем по
+    # отобранным, а персональный порог — по ВСЕМ допущенным отпечаткам, как до P2-4.
+    otobrano = {name: _разнообразие(vectors) for name, vectors in by_person.items()}
+    centry = {name: centr(vectors) for name, vectors in otobrano.items()}
     widths = {len(c) for c in centry.values()}
     if len(widths) != 1:
         raise BazaNeTa("отпечатки людей в базе разной длины — сняты разными моделями; опознание не выполнено")
@@ -235,7 +386,14 @@ def etalony(path) -> tuple[dict[str, list[float]], dict]:
             if q05 >= PERSONAL_MIN and негатив_близко < 0.60:
                 порог = max(PERSONAL_MIN, min(POROG, round(q05 - PERSONAL_SHIFT, 3)))
         porogi[имя] = порог
-    сводка = {"lyudey": len(centry), "otpechatkov": sum(len(v) for v in by_person.values()), "path": str(path),
+    настройки = nastroyki_otbora()
+    всего = sum(len(v) for v in by_person.values())
+    в_центре = sum(len(v) for v in otobrano.values())
+    сводка = {"lyudey": len(centry), "otpechatkov": всего, "path": str(path),
+              "otbor": {"on": настройки["on"], "cap": настройки["cap"], "dup": настройки["dup"],
+                        "far": настройки["far"], "min_keep": настройки["min_keep"],
+                        "v_centre": в_центре, "otseyan": всего - в_центре,
+                        "redkih": sum(1 for v in by_person.values() if len(v) <= настройки["min_keep"])},
               "porogi": porogi,
               "personal_porog": sum(1 for p in porogi.values() if p < POROG),
               "negatives": {k: len(v) for k, v in negatives.items()},
