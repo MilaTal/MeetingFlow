@@ -1589,6 +1589,36 @@ class MeetingPipeline:
         return {"markdown": markdown, "sections": sections, "calls": budget.calls,
                 "cost_usd": round(budget.cost_usd, 4), "model": self.gen.model}
 
+    def перегенерировать_темы(self, meeting_id: int, version: int, theme_ids: list[str],
+                              reason: str = "") -> dict:
+        """Частичная перегенерация выбранных тем (P2-3 MF, 07.12.2026 — зеркало ПЛ).
+
+        Модель получает только окно темы и возвращает блоки этой темы; формат проверяется до замены,
+        факты/опора сверяются по окну, задачи и договорённости не пересобираются — проверяется их
+        сохранность. Бюджет — общий на пакет: не больше 10 тем и 10 вызовов, время и деньги по пределу
+        полной сборки, но не меньше минуты на тему.
+        """
+        from . import peregen_tem
+        meeting = self.s.get("meetings", meeting_id)
+        if not meeting:
+            raise ValueError("Встреча не найдена.")
+        theme_ids = [str(x) for x in (theme_ids or []) if str(x).strip()][:peregen_tem.МАКСИМУМ_ТЕМ_ЗА_ПРОГОН]
+        base = BudgetLimits(**self.theme.get("budget", {}))
+        limits = replace(base, max_calls=min(peregen_tem.МАКСИМУМ_ТЕМ_ЗА_ПРОГОН, base.max_calls),
+                         max_calls_per_step=min(peregen_tem.МАКСИМУМ_ТЕМ_ЗА_ПРОГОН, base.max_calls_per_step),
+                         max_cost_usd=min(peregen_tem.ПРЕДЕЛ_СТОИМОСТИ_НА_ТЕМУ * len(theme_ids), base.max_cost_usd),
+                         max_seconds=min(peregen_tem.ПРЕДЕЛ_СЕКУНД_НА_ТЕМУ * max(1, len(theme_ids)), base.max_seconds),
+                         max_chars_per_call=min(200_000, base.max_chars_per_call))
+        budget = RunBudget(limits)
+
+        def модель(system: str, user: str) -> dict:
+            return self._call(self.gen, budget, "theme_regenerate", system, user, meeting_id)
+
+        итог = peregen_tem.перегенерировать(self.s, meeting_id, version, theme_ids, reason, model=модель)
+        итог["calls"] = int(итог.get("calls") or budget.calls)
+        итог["cost_usd"] = round(budget.cost_usd, 4)
+        return итог
+
     def _журнал_итога(self, meeting_id: int, rep: RunReport, budget, closing_mentioned: int) -> None:
         """Итог прогона в журнал вызовов — общий путь для обычной сборки и для пустого протокола (18.11.2026):
         пустой протокол выходит раньше, и без этого записи с `run` не было — тесты и разбор не видели прогон."""
@@ -3215,6 +3245,14 @@ class MeetingPipeline:
                 версия_id = self.s.insert("protocol_versions", meeting_id=meeting_id, version=n + 1,
                                          protocol_md=protocol_md, model=", ".join(dict.fromkeys(wrote)),
                                          built_at=built)
+                # P2-3 MF (07.12.2026, зеркало ПЛ faa5aa04): карта тем рядом с версией — реестр смысловых
+                # тем, block→theme с уверенностью и метрики покрытия. Нужна частичной перегенерации и Quick.
+                # Сбой карты не отменяет сохранённый протокол: карточка шага и полная сборка остаются.
+                try:
+                    from . import peregen_tem as _переген
+                    _переген.записать_снимок(self.s, meeting_id, n + 1, safe_source.text, protocol_md)
+                except Exception as exc:  # noqa: BLE001 — карта не должна ронять сохранение
+                    self.step_failed(project_id, meeting_id, "Карта тем версии", exc)
         except Exception as e:  # всё откатилось — реестр не наполовину
             rep.status, rep.detail = "error", f"Сбой при сохранении — изменения не применены ({type(e).__name__}: {e})."
             self.cards.open(project_id, "technical", "Сбой сохранения прогона",
