@@ -155,6 +155,13 @@ SCHEMA: dict[str, dict[str, str]] = {
                              "decided_at": "TEXT", "created_at": "TEXT"},
     "sessions": {"id": "INTEGER PRIMARY KEY", "token_hash": "TEXT", "account_id": "INTEGER", "created_at": "TEXT",
                  "expires_at": "TEXT", "remember": "INTEGER DEFAULT 0", "via_shared": "INTEGER DEFAULT 0"},
+    # Снимок карты тем рядом с версией протокола (P2-3 MF, 07.12.2026, зеркало ПЛ): реестр смысловых тем,
+    # карта block→theme и метрики покрытия нужны частичной перегенерации и Quick «по темам». Полный текст окон
+    # хранится сжатым (zlib+base64), TTL 90 дней, не больше 20 версий, действующая — всегда.
+    "theme_snapshots": {"id": "INTEGER PRIMARY KEY", "meeting_id": "INTEGER", "version": "INTEGER",
+                        "source_digest": "TEXT DEFAULT ''", "protocol_digest": "TEXT DEFAULT ''",
+                        "registry_json": "TEXT DEFAULT '{}'", "blocks_json": "TEXT DEFAULT '[]'",
+                        "created_at": "TEXT"},
 }
 
 
@@ -203,6 +210,8 @@ class Store:
         ("ix_mf_meetings_project_date", "meetings", ["project_id", "date"]),
         # 01.12.2026: /health считает sources по voice_state/removed_at; без индекса COUNT на SMB — 775 мс
         ("ix_mf_sources_voice_state", "sources", ["voice_state", "removed_at"]),
+        # 07.12.2026: карта тем и Quick «по темам» читают последнюю версию снимка встречи
+        ("ix_mf_theme_snapshots_meeting", "theme_snapshots", ["meeting_id", "version", "id"]),
     ]
 
     def _ensure_indexes(self) -> None:

@@ -16,9 +16,10 @@ import json
 import re
 from datetime import date
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from ...core import peregen_tem
 from ...core import units as units_mod
 from ...core.store import now
 from ...core.types import TaskStatus
@@ -51,6 +52,13 @@ class NoteActIn(InModel):
 
 class UnitActIn(InModel):
     action: str
+
+
+class ThemesRegenIn(InModel):
+    """Частичная перегенерация: 1–10 тем, только после просмотра diff (P2-3 MF, 07.12.2026)."""
+    theme_ids: list[str] = Field(default_factory=list)
+    confirm: bool = False
+    reason: str = ""
 
 
 def _cells(line: str) -> list[str]:
@@ -490,3 +498,64 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
             raise HTTPException(400, "Неизвестное действие")
         status = {t["id"]: t["status"] for t in store.q("SELECT id, status FROM tasks")}
         return unit_out(store.get("units", uid), status, row["meeting_id"])
+
+    # -------------------------------------------------------------------------------------------------------------
+    # Карта тем, частичная перегенерация, Quick «по темам» (P2-3 MF, 07.12.2026 — зеркало ПЛ faa5aa04)
+    # -------------------------------------------------------------------------------------------------------------
+
+    @r.get("/meetings/{mid}/themes")
+    def meeting_themes(mid: int, request: Request):
+        """Темы версии, карта block→theme, уверенность и пометка «нет блоков» для панели выбора."""
+        ctx.need_user(request)
+        ctx.meeting_or_404(mid)
+        return peregen_tem.темы_для_экрана(store, mid)
+
+    @r.post("/meetings/{mid}/themes/regenerate", status_code=202)
+    def meeting_themes_regenerate(mid: int, payload: ThemesRegenIn, request: Request):
+        """Подтверждённая человеком частичная перегенерация 1–10 тем; одна версия протокола за прогон."""
+        ctx.need_admin(request)
+        ctx.meeting_or_404(mid)
+        if not payload.confirm:
+            raise HTTPException(409, "Нужно подтверждение человека: передайте confirm=true после просмотра diff.")
+        theme_ids = list(dict.fromkeys(x.strip() for x in payload.theme_ids if x.strip()))
+        if not theme_ids:
+            raise HTTPException(422, "Не выбрана ни одна тема.")
+        if len(theme_ids) > peregen_tem.МАКСИМУМ_ТЕМ_ЗА_ПРОГОН:
+            raise HTTPException(422, f"За один прогон — не больше {peregen_tem.МАКСИМУМ_ТЕМ_ЗА_ПРОГОН} тем.")
+        row = store.q("SELECT MAX(version) AS v FROM protocol_versions WHERE meeting_id=?", (mid,))
+        version = int((row[0].get("v") if row else 0) or 0)
+        if not version:
+            raise HTTPException(409, "У встречи ещё нет сохранённого протокола")
+        карта = peregen_tem.обеспечить_карту(store, mid, version)
+        if карта is None:
+            raise HTTPException(409, "У этой версии нет карты тем — пересоберите протокол полной сборкой один раз.")
+        с_блоками = {b.get("theme_id") for b in peregen_tem.снимок_из_карты(карта)["blocks"] if b.get("theme_id")}
+        без_блоков = [x for x in theme_ids if x not in с_блоками]
+        if без_блоков:
+            raise HTTPException(422, "У выбранных тем нет блоков в протоколе — перегенерация не предлагается: "
+                                     + ", ".join(без_блоков))
+
+        def _работа() -> dict:
+            return pipe.перегенерировать_темы(mid, version, theme_ids, payload.reason)
+
+        итог = peregen_tem.запустить_фоново(store, mid, version, theme_ids, payload.reason, работа=_работа)
+        if итог.get("status") == "busy":
+            raise HTTPException(409, "Перегенерация этой встречи уже идёт")
+        return итог
+
+    @r.get("/meetings/{mid}/themes/status")
+    def meeting_themes_status(mid: int, request: Request):
+        """Статус фоновой частичной перегенерации: экран опрашивает, пока `running` true."""
+        ctx.need_user(request)
+        ctx.meeting_or_404(mid)
+        return peregen_tem.состояние_перегенерации(mid) or {"running": False}
+
+    @r.get("/meetings/{mid}/changes")
+    def meeting_changes(mid: int, request: Request, themes: str | None = Query(None)):
+        """Quick «только изменённые»: 0 вызовов модели; `?themes=t-1,t-2` — сводка по выбранным темам."""
+        ctx.need_user(request)
+        ctx.meeting_or_404(mid)
+        theme_ids = [x.strip() for x in (themes or "").split(",") if x.strip()] or None
+        итог = peregen_tem.изменения_протокола(store, mid, theme_ids)
+        итог["пометки_на_полях"] = peregen_tem.пометки_на_полях(store, mid)
+        return итог
