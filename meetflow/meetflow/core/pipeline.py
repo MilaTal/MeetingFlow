@@ -406,6 +406,52 @@ _DATE_IN_TEXT = re.compile(
 def _without_dates(text: str) -> str:
     return _DATE_IN_TEXT.sub(" ", text or "")
 
+
+def _unknown_карточки(cards, store, project_id: int, meeting_id: int, protocol_md: str,
+                      неизв_аббр: list, проекты: list, люди: list) -> int:
+    """P0-11 (08.12.2026, зеркало Планёрки): unknown → карточка «Разбора» с кандидатами.
+
+    Три класса (klassifikator_tokenov): known_garbage (whitelist) правится только по whitelist;
+    ok (уверенный entity-linking/внешний) не флагится; unknown — карточка «добавить в справочник/алиасы»,
+    тело НЕ меняется. Пакетно, не больше 15 за встречу (норма разбора). Повтор не заводится (cards.open).
+    """
+    from . import klassifikator_tokenov as kt
+    from . import registry as _reg
+    vocab = set()
+    for ч in люди or []:
+        vocab |= {w.lower().replace("ё", "е") for w in re.findall(r"[А-Яа-яЁёA-Za-z\-]{3,}", ч or "")}
+    for п in проекты or []:
+        vocab |= {w.lower().replace("ё", "е") for w in re.findall(r"[А-Яа-яЁёA-Za-z\-]{3,}", str(п.get("name") or ""))}
+    # P0-11 шаг 5: подтверждённые владельцем unknown больше не флагятся; отклонённые — known_garbage
+    спр = _reg.справочники_p0c(store, project_id)
+    vocab |= {w.lower().replace("ё", "е") for w in спр["известные_названия"]}
+    токены = list(неизв_аббр or [])
+    for строка in (protocol_md or "").splitlines():
+        if строка.lstrip().startswith("#") or строка.lstrip().startswith("|"):
+            continue
+        for m in re.finditer(r"[А-ЯЁ][а-яё]{3,}", строка):
+            before = строка[:m.start()].rstrip()
+            if not before or before[-1] in ".!?":
+                continue  # заглавная по началу предложения/строки — не название
+            токены.append(m.group(0))
+    результаты = kt.классифицировать_список(токены, vocab=vocab, люди=люди or [],
+                                            проекты=проекты or [], контекст=protocol_md or "", **спр)
+    n = 0
+    for r in результаты:
+        if n >= 15:
+            break
+        if r["класс"] != kt.UNKNOWN:
+            continue
+        card = kt.карточка_разбора(r)
+        if not card:
+            continue
+        cards.open(project_id, "unknown_token", f"Нет в справочнике (не мусор): {r['токен']}",
+                   {"токен": r["токен"], "кандидаты": card["кандидаты"],
+                    "предложение": card["предложение"], "текст": card["текст"]}, meeting_id)
+        n += 1
+    return n
+
+
 class MeetingPipeline:
     _locks: dict[tuple[int, int], threading.Lock] = {}
     _locks_guard = threading.Lock()
@@ -2884,6 +2930,10 @@ class MeetingPipeline:
                     if _неизв_аббр:
                         self.cards.open(project_id, "technical", "Неизвестные аббревиатуры (проверить по справочнику)",
                                         {"аббревиатуры": _неизв_аббр[:20]}, meeting_id)
+                    # P0-11 (08.12.2026, зеркало Планёрки): unknown → карточка «Разбора» с кандидатами и
+                    # «добавить в справочник/алиасы», а не молчаливая пометка «мусор». Тело не меняется.
+                    _unknown_карточки(self.cards, self.s, project_id, meeting_id, protocol_md,
+                                      _неизв_аббр, _проекты_спр, люди_команды)
                 except Exception as exc:  # noqa: BLE001 — приведение не отменяет собранный протокол
                     self.step_failed(project_id, meeting_id, "Приведение проектов/аббревиатур", exc)
                 # Проверка фамилий по «Команде» (слово владелицы 12.11.2026): «Песковнов» при «Пискунов» в справочнике
@@ -2892,7 +2942,17 @@ class MeetingPipeline:
                 имена_разговорные: list[str] = []
                 try:
                     from . import identity as _ид
-                    чужие_фамилии = _ид.подозрительные_фамилии(protocol_md, люди_команды)
+                    # P0-11 (шаг 6): внешние контрагенты разрешаются через проектный vocab/алиасы и
+                    # признак «внешний участник» — наличия в «Команде» не требуем.
+                    _vocab_p0c = set()
+                    for _ч in люди_команды:
+                        _vocab_p0c |= {w.lower().replace("ё", "е") for w in re.findall(r"[А-Яа-яЁёA-Za-z\-]{3,}", _ч or "")}
+                    _проекты_p0c = locals().get("_проекты_спр", [])
+                    for _п in _проекты_p0c:
+                        _vocab_p0c |= {w.lower().replace("ё", "е")
+                                       for w in re.findall(r"[А-Яа-яЁёA-Za-z\-]{3,}", str(_п.get("name") or ""))}
+                    чужие_фамилии = _ид.подозрительные_фамилии(protocol_md, люди_команды,
+                                                               vocab=_vocab_p0c, проекты=_проекты_p0c)
                     имена_разговорные = _ид.имена_не_по_шаблону(protocol_md, люди_команды)
                 except Exception as exc:  # noqa: BLE001 — проверка не отменяет собранный протокол
                     self.step_failed(project_id, meeting_id, "Проверка фамилий", exc)

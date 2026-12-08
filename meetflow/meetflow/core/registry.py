@@ -293,3 +293,100 @@ class OperatorMemory:
 
     def restore(self, rule_id: int) -> None:
         self.s.update("operator_rules", rule_id, revoked_at=None)
+
+
+# --- P0-11 (08.12.2026): обратная связь «unknown → справочник/алиасы/ASR-словарь» (зеркало Планёрки) ---
+def _список_настрой(store: Store, key: str, project_id: int) -> list:
+    val = store.get_setting(key, project_id=project_id, default=[])
+    if isinstance(val, str):
+        try:
+            val = json.loads(val)
+        except Exception:  # noqa: BLE001
+            val = [x.strip() for x in val.split(",") if x.strip()]
+    return list(val or [])
+
+
+def _добавить_в_настрой(store: Store, key: str, project_id: int, токен: str) -> bool:
+    from . import klassifikator_tokenov as kt
+    lst = _список_настрой(store, key, project_id)
+    if kt._норм(токен) in {kt._норм(x) for x in lst}:
+        return False
+    lst.append(токен.strip())
+    store.set_setting(key, lst, project_id=project_id, by="p0c")
+    return True
+
+
+def _добавить_алиас_проекта(store: Store, проект: str, токены: list) -> int:
+    """Дописать подтверждённые написания в алиасы проекта (JSON-список). Их читает slovar_whisper (ASR)."""
+    from . import klassifikator_tokenov as kt
+    rows = store.q("SELECT id, aliases FROM projects WHERE name=? AND deleted=0", (проект,))
+    if not rows:
+        return 0
+    p = rows[0]
+    try:
+        алиасы = json.loads(p["aliases"] or "[]")
+    except Exception:  # noqa: BLE001
+        алиасы = [a.strip() for a in (p["aliases"] or "").split(",") if a.strip()]
+    if not isinstance(алиасы, list):
+        алиасы = []
+    существующие = {kt._норм(a) for a in алиасы}
+    новые = [t for t in токены if kt._норм(t) not in существующие]
+    if not новые:
+        return 0
+    store.update("projects", p["id"], aliases=json.dumps(алиасы + новые, ensure_ascii=False))
+    return len(новые)
+
+
+def подтвердить_unknown(store: Store, project_id: int, токен: str, *, вид: str = "слово",
+                        канон: str | None = None, проект: str | None = None, by: str = "") -> dict:
+    """P0-11 шаг 5: подтверждённый владельцем unknown → справочник/алиасы/ASR-словарь.
+
+    После подтверждения токен известен (настройки p0c_known_words/p0c_known_entities, алиасы проекта)
+    и в следующий раз НЕ флагится. Канон — подтверждённая пара «услышано→правильно» (p0c_name_fixes).
+    Зеркало Планёрки `operator_memory.подтвердить_unknown`. Возвращает дополнения.
+    """
+    from . import klassifikator_tokenov as kt
+    t = (токен or "").strip()
+    if not t:
+        return {}
+    доп = kt.подтверждения_в_словари(t, канон=канон, проект=проект, вид=вид)
+    if вид == "название" or проект:
+        _добавить_в_настрой(store, "p0c_known_entities", project_id, t)
+    else:
+        _добавить_в_настрой(store, "p0c_known_words", project_id, t)
+    if канон and kt._норм(канон) != kt._норм(t):
+        fixes = store.get_setting("p0c_name_fixes", project_id=project_id, default={}) or {}
+        if isinstance(fixes, str):
+            try:
+                fixes = json.loads(fixes)
+            except Exception:  # noqa: BLE001
+                fixes = {}
+        fixes[t] = канон
+        store.set_setting("p0c_name_fixes", fixes, project_id=project_id, by="p0c")
+        _добавить_в_настрой(store, "p0c_known_entities", project_id, канон)
+    if проект:
+        _добавить_алиас_проекта(store, проект, [t])
+    store.insert("decisions", project_id=project_id, what=f"unknown: {t}",
+                 decision="добавлено в справочник/алиасы", why=by or "P0-11", at=now())
+    return доп
+
+
+def отклонить_unknown(store: Store, project_id: int, токен: str, *, вид: str = "слово", by: str = "") -> None:
+    """P0-11: владелец отклонил unknown как ошибку распознавания → known_garbage (память решений)."""
+    t = (токен or "").strip()
+    if not t:
+        return
+    key = "p0c_garbage_entities" if вид == "название" else "p0c_garbage_words"
+    _добавить_в_настрой(store, key, project_id, t)
+    store.insert("decisions", project_id=project_id, what=f"unknown: {t}",
+                 decision="отклонено как ошибка распознавания", why=by or "P0-11", at=now())
+
+
+def справочники_p0c(store: Store, project_id: int) -> dict:
+    """Снимок подтверждений/отклонений P0-11 для классификатора (известные/мусор слова и названия)."""
+    return {
+        "известные_слова": set(_список_настрой(store, "p0c_known_words", project_id)),
+        "известные_названия": set(_список_настрой(store, "p0c_known_entities", project_id)),
+        "мусор_слова": set(_список_настрой(store, "p0c_garbage_words", project_id)),
+        "мусор_названия": set(_список_настрой(store, "p0c_garbage_entities", project_id)),
+    }

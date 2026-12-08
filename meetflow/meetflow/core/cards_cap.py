@@ -17,7 +17,7 @@ from .store import now
 
 ГРУППЫ_РАЗБОРА = {
     "Срок": ("due_unconfirmed", "closing_candidate", "mass_closing"),
-    "Задачи и замечания": ("held_task", "member_note", "review_finding", "task_doubt"),
+    "Задачи и замечания": ("held_task", "member_note", "review_finding", "task_doubt", "unknown_token"),
 }
 
 

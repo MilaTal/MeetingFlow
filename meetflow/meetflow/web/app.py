@@ -1426,6 +1426,26 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
         payload = json.loads(c["payload"] or "{}")
         cands = payload.get("candidates") or []
         chosen = None
+        if c["kind"] == "unknown_token":
+            # P0-11 (08.12.2026, зеркало Планёрки): unknown — на разбор, НЕ мусор. «Добавить в
+            # справочник/алиасы» (accept) делает токен известным — в следующий раз не флагится (шаг 5).
+            # «Своё» (custom) — подтверждённая пара «услышано→правильно». Reject — ошибка распознавания.
+            from ..core import registry as _reg
+            токен = (payload.get("токен") or "").strip()
+            вид = "название" if токен[:1].isupper() else "слово"
+            by = u["name"] or u["role"]
+            if body.status == CardStatus.REJECTED:
+                _reg.отклонить_unknown(store, c["project_id"], токен, вид=вид, by=by)
+                res = "отклонено как ошибка распознавания"
+            else:
+                канон = (body.resolution or "").strip() if body.action == "custom" else ""
+                if body.action == "custom" and not канон:
+                    raise HTTPException(422, "Впишите правильное написание — поле пустое.")
+                _reg.подтвердить_unknown(store, c["project_id"], токен, вид=вид, канон=канон or None, by=by)
+                res = "добавлено в справочник/алиасы" + (f": {токен} → {канон}" if канон else "")
+            out = pipe.cards.resolve(cid, body.status, body.resolution or res, body.why)
+            _rebuild_after_card(c, payload, body, by)
+            return out
         if c["kind"] == "assign_person" and body.status == CardStatus.ACCEPTED and body.new_full_name.strip():
             # новый человек — внешний; без организации или роли не заводится, задача остаётся без исполнителя
             if not (body.new_organization.strip() and body.new_role.strip()):
