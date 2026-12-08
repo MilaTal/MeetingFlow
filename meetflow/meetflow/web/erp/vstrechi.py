@@ -1009,6 +1009,11 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
             raise HTTPException(400, ЕСЛИ_НЕТ_МАТЕРИАЛОВ)
         if m.get("protocol_md") and m.get("protocol_hand_edited"):
             raise HTTPException(409, ПЕРЕСБОРКА_ЗАПРЕЩЕНА)
+        # P0-6 (аудит 03–08.12.2026): версия владелицы (owner_hand%) защищена и без флага ручной правки.
+        _посл = store.q("SELECT model FROM protocol_versions WHERE meeting_id=? ORDER BY version DESC, id DESC LIMIT 1",
+                        (mid,))
+        if _посл and str(_посл[0].get("model") or "").lower().startswith("owner_hand"):
+            raise HTTPException(409, ПЕРЕСБОРКА_ЗАПРЕЩЕНА)
         b = building(mid)
         if b["running"]:
             return {"status": "already_running", "since": b["since"], "queue": {"строки": queue_lines(mid)}}
