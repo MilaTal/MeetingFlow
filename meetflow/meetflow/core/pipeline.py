@@ -1686,6 +1686,18 @@ class MeetingPipeline:
         if meeting.get("date"):          # дата не в ISO не ломает сравнения и единицы (01/24)
             d0 = lenient_date(meeting["date"])
             meeting = {**meeting, "date": d0.isoformat() if d0 else None}
+        # P0-6 (аудит 03–08.12.2026, зеркало Планёрки): ручная версия владелицы не затирается автопересборкой
+        # без явного слова. Признак — флаг protocol_hand_edited ИЛИ последняя версия protocol_versions с
+        # model like 'owner_hand%' (импорт версии владелицы флаг не ставил, поэтому пересборка её перекрывала).
+        _посл = self.s.q("SELECT model FROM protocol_versions WHERE meeting_id=? ORDER BY version DESC, id DESC LIMIT 1",
+                         (meeting_id,))
+        _owner_hand = bool(_посл) and str(_посл[0].get("model") or "").lower().startswith("owner_hand")
+        if meeting.get("protocol_hand_edited") or _owner_hand:
+            rep.status = "hand_edited"
+            rep.detail = ("Текущая версия — ручная версия владелицы; автопересборка её не затирает. "
+                          "Пересобрать поверх ручных правок можно только явным действием человека.")
+            self._журнал_итога(meeting_id, rep, RunBudget(BudgetLimits(**self.theme.get("budget", {}))), 0)
+            return rep
         srcs = self.s.q("SELECT * FROM sources WHERE meeting_id=? AND removed_at IS NULL ORDER BY id", (meeting_id,))
         transcripts = [s for s in srcs if s["kind"] == SourceKind.TRANSCRIPT.value]
         notes = [s for s in srcs if s["kind"] == SourceKind.NOTES.value]
@@ -2849,6 +2861,31 @@ class MeetingPipeline:
                 if замены_имён:
                     self.cards.open(project_id, "event", "В протоколе имена приведены к полным",
                                     {"заменено": замены_имён[:20]}, meeting_id)
+                # P0-1/P0-4 (аудит 03–08.12.2026, зеркало Планёрки): привязка проекта по справочнику с
+                # нечётким матчем (Пинеф→Кинеф, Рассу→РАСУ) и whitelist мусорных аббревиатур в теле.
+                try:
+                    from . import privedenie_imen, chistka_protokola
+                    _проекты_спр = []
+                    for _p in self.s.q("SELECT id, name, aliases FROM projects WHERE deleted=0 AND archived=0"):
+                        _al = _p["aliases"] or ""
+                        try:
+                            _al = ", ".join(json.loads(_al)) if _al.strip().startswith("[") else _al
+                        except Exception:  # noqa: BLE001
+                            pass
+                        _проекты_спр.append({"name": _p["name"], "aliases": _al, "id": _p["id"]})
+                    protocol_md, _замены_пр = privedenie_imen.привести_проекты(protocol_md, _проекты_спр)
+                    protocol_md, _замены_аббр, _неизв_аббр = chistka_protokola.whitelist_аббревиатур(protocol_md)
+                    if _замены_пр:
+                        self.cards.open(project_id, "event", "В протоколе проекты приведены по справочнику",
+                                        {"заменено": _замены_пр[:20]}, meeting_id)
+                    if _замены_аббр:
+                        self.cards.open(project_id, "event", "В протоколе аббревиатуры приведены по справочнику",
+                                        {"заменено": _замены_аббр[:20]}, meeting_id)
+                    if _неизв_аббр:
+                        self.cards.open(project_id, "technical", "Неизвестные аббревиатуры (проверить по справочнику)",
+                                        {"аббревиатуры": _неизв_аббр[:20]}, meeting_id)
+                except Exception as exc:  # noqa: BLE001 — приведение не отменяет собранный протокол
+                    self.step_failed(project_id, meeting_id, "Приведение проектов/аббревиатур", exc)
                 # Проверка фамилий по «Команде» (слово владелицы 12.11.2026): «Песковнов» при «Пискунов» в справочнике
                 # не должен уходить в готовый протокол молча. Найденное вне «Команды» — карточка и черновик.
                 чужие_фамилии: list[str] = []
@@ -3069,14 +3106,24 @@ class MeetingPipeline:
                     from . import control_kachestva as _кк
                     _строка_контроля = _кк.контролировать(встреча=meeting_id, источник=_источник,
                                                           протокол=protocol_md)
-                    _блок = _кк.блок_текст(_строка_контроля)
-                    if _блок:
-                        protocol_md = protocol_md.rstrip() + "\n\n" + _блок
+                    # P0-2 (аудит 08.12.2026, слово владелицы «убрать сервисные элементы»): служебный блок
+                    # «Контроль качества» с моделью и сырыми JSON 402 в тело протокола НЕ дописывается —
+                    # он живёт в build_note (строка ниже) и журнале/карточках. Тело документа — факты/задачи.
                     _доп_строка = _кк.строка_build_note(_строка_контроля)
                     if _доп_строка:
                         _примечание = (_примечание + "; " + _доп_строка).strip("; ")
                 except Exception as exc:  # noqa: BLE001 — контроль не должен отменять сохранённый протокол
                     self.step_failed(project_id, meeting_id, "Контроль качества", exc)
+                # P0-3 (аудит 03–08.12.2026, зеркало Планёрки): пост-саммари дедупликация таблицы задач
+                # документа — смысловые дубли строк (№8≈26, №11≈30) сливаются в одну, не плодятся.
+                try:
+                    from . import chistka_protokola as _чп
+                    protocol_md, _журнал_дедуп = _чп.свести_дубли_в_таблице(protocol_md)
+                    if _журнал_дедуп:
+                        self.cards.open(project_id, "event", "Дубли задач в протоколе сведены",
+                                        {"сведено": _журнал_дедуп[:20]}, meeting_id)
+                except Exception as exc:  # noqa: BLE001 — дедуп не отменяет сохранённый протокол
+                    self.step_failed(project_id, meeting_id, "Дедупликация задач", exc)
                 self.s.update("meetings", meeting_id, protocol_md=protocol_md, protocol_built_at=built,
                               built_from=[s["name"] for s in srcs], build_note=_примечание)
                 # паспорт принятого протокола (12.11.2026): после пересборки сверяем числа и фразы; расхождение —

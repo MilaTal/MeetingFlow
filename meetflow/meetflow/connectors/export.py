@@ -21,6 +21,9 @@ class MarkdownOutput(OutputConnector):
     extension = ".md"
 
     def render(self, markdown: str, title: str) -> bytes:
+        # P0-2 (аудит 08.12.2026): служебный блок «Контроль качества» (модели, JSON 402) в выгрузку не идёт.
+        from ..core import chistka_protokola
+        markdown, _ = chistka_protokola.вырезать_служебный_блок(markdown or "")
         return markdown.encode("utf-8")
 
 
@@ -39,6 +42,9 @@ class DocxOutput(OutputConnector):
         from pathlib import Path
 
         from . import md_to_docx
+        # P0-2 (аудит 08.12.2026): служебный QC-блок вырезаем и из прежних версий, где он был в теле.
+        from ..core import chistka_protokola
+        markdown, _ = chistka_protokola.вырезать_служебный_блок(markdown or "")
 
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "protocol.md"
