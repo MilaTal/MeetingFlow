@@ -17,8 +17,13 @@ from .store import now
 
 ГРУППЫ_РАЗБОРА = {
     "Срок": ("due_unconfirmed", "closing_candidate", "mass_closing"),
-    "Задачи и замечания": ("held_task", "member_note", "review_finding", "task_doubt", "unknown_token"),
+    "Задачи и замечания": ("held_task", "member_note", "review_finding", "task_doubt"),
 }
+
+# P0-11 (08.12.2026, зеркало Планёрки razbor_groups_cap.НЕ_ПОД_ПОРОГОМ): unknown-токены НЕ под порогом.
+# «Нет в справочнике» — не мусор: молчаливое закрытие сверх 30 теряло разбор. Приток ограничен 15
+# карточками на встречу и дедупом; разбираются пакетно (добавить в справочник/алиасы).
+НЕ_ПОД_ПОРОГОМ = ("unknown_token",)
 
 
 def _закрыть(store, ids: list[int], resolution: str) -> int:
