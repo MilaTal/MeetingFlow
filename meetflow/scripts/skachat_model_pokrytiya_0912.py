@@ -16,8 +16,11 @@ import sys
 from pathlib import Path
 
 МОДЕЛЬ_ID = "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
+# fp32 ONNX — основной CPU-путь (torch-CPU на ЛМ медленный); int8 НЕ качаем по умолчанию:
+# квантованный DeBERTa сильно теряет в entailment (замер 09.12), только запасной вручную.
 НУЖНЫЕ = ["config.json", "model.safetensors", "spm.model", "tokenizer.json",
-          "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json"]
+          "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
+          "onnx/model.onnx"]
 
 
 def папка_по_умолчанию() -> Path:
@@ -35,8 +38,10 @@ def главное() -> int:
     разбор = argparse.ArgumentParser(description="Скачать судью покрытия P1-6 (mDeBERTa NLI)")
     разбор.add_argument("--dir", default=None, help="папка модели (по умолчанию POKRYTIE_MODEL_DIR/VOICE_MODELS_DIR)")
     разбор.add_argument("--force", action="store_true", help="перекачать, даже если веса уже есть")
+    разбор.add_argument("--no-onnx", action="store_true", help="без ONNX-графа (только torch-веса)")
     арг = разбор.parse_args()
     папка = Path(арг.dir) if арг.dir else папка_по_умолчанию()
+    нужные = [и for и in НУЖНЫЕ if not (арг.no_onnx and и.startswith("onnx/"))]
     if not арг.force and (папка / "model.safetensors").is_file() and (папка / "config.json").is_file():
         print(f"модель уже на месте: {папка} (--force чтобы перекачать)")
         return 0
@@ -46,8 +51,8 @@ def главное() -> int:
         print("нет huggingface_hub: python -m pip install huggingface_hub")
         return 1
     папка.mkdir(parents=True, exist_ok=True)
-    print(f"качаю {МОДЕЛЬ_ID} → {папка} (только torch-файлы, ~580 МБ)")
-    snapshot_download(repo_id=МОДЕЛЬ_ID, local_dir=str(папка), allow_patterns=НУЖНЫЕ,
+    print(f"качаю {МОДЕЛЬ_ID} → {папка} (torch-веса ~580 МБ + fp32 ONNX ~1,1 ГБ)")
+    snapshot_download(repo_id=МОДЕЛЬ_ID, local_dir=str(папка), allow_patterns=нужные,
                       max_workers=4)
     готово = all((папка / и).is_file() for и in ("config.json", "model.safetensors", "spm.model"))
     print("ГОТОВО" if готово else "НЕ ПОЛНОЕ СКАЧИВАНИЕ — проверьте сеть и повторите")

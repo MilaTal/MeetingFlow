@@ -231,3 +231,37 @@ def test_журнал_не_роняет_на_плохом_пути(tmp_path):
     файл = tmp_path / "файл"
     файл.write_text("x", encoding="utf-8")
     па.записать_журнал(файл / "внутри-файла.jsonl", {"состояние": "ок"})  # OSError глотается
+
+
+# --- выбор бэкенда (без загрузки модели) ---------------------------------------
+def test_готовность_выбор_бэкенда(tmp_path):
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "spm.model").write_bytes(b"x")
+    судья = па.СудьяПокрытия(папка=tmp_path, бэкенд="torch")
+    assert not судья.готовность()["готов"]          # нет torch-весов
+    (tmp_path / "model.safetensors").write_bytes(b"x")
+    г = судья.готовность()
+    assert г["готов"] and г["бэкенд"] == "torch"
+    onnx = па.СудьяПокрытия(папка=tmp_path, бэкенд="onnx")
+    assert not onnx.готовность()["готов"]           # нет onnx-весов
+    (tmp_path / "onnx").mkdir()
+    (tmp_path / "onnx" / "model.onnx").write_bytes(b"x")
+    г2 = onnx.готовность()
+    assert г2["бэкенд"] == "onnx"
+    import importlib.util
+    if importlib.util.find_spec("onnxruntime"):
+        assert г2["готов"]
+    else:
+        assert not г2["готов"] and "onnxruntime" in г2["причина"]
+
+
+def test_auto_приоритет_fp32_onnx_над_int8(tmp_path):
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "spm.model").write_bytes(b"x")
+    (tmp_path / "model.safetensors").write_bytes(b"x")
+    (tmp_path / "onnx").mkdir()
+    (tmp_path / "onnx" / "model_quantized.onnx").write_bytes(b"x")
+    судья = па.СудьяПокрытия(папка=tmp_path)        # auto
+    assert судья._onnx_файл().name == "model_quantized.onnx"
+    (tmp_path / "onnx" / "model.onnx").write_bytes(b"x")
+    assert судья._onnx_файл().name == "model.onnx"  # fp32 приоритетнее int8 (замер 09.12)

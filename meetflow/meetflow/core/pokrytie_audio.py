@@ -24,6 +24,14 @@ golden 20–30 встреч против АУДИО, не единственны
 `~/.cache/pokrytie_audio/mdeberta-nli`. Скачивание: `scripts/skachat_model_pokrytiya_0912.py`.
 Файл-близнец: MeetFlow `meetflow/core/pokrytie_audio.py` — байт-в-байт (кроме перевода строк,
 как `klassifikator_tokenov`, `chistka_protokola`).
+
+Бэкенды (POKRYTIE_BACKEND=auto|onnx|torch): на текущей ЛМ (VM, Xeon E5-2640 v4, без GPU)
+torch-CPU путь mDeBERTa патологически медленный (~10 с/пара при 384 токенах, замер 09.12) —
+полный pairwise неfeasible. Поэтому auto отдаёт приоритет ONNX Runtime с fp32-графом
+`onnx/model.onnx` (тот же репо, MIT): fused-граф без einsum-накладных, CPU feasible.
+int8 `onnx/model_quantized.onnx` — ТОЛЬКО запасной (замер 09.12: entailment известной пары
+0.57 против 0.99 fp32 — квантование DeBERTa сильно сжимает логиты, для калибровки не годится).
+torch остаётся fallback (GPU-машины). fp16 off везде (mDeBERTa не поддерживает).
 """
 from __future__ import annotations
 
@@ -35,6 +43,9 @@ import time
 from pathlib import Path
 
 МОДЕЛЬ_ID = "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
+БЭКЕНД = os.environ.get("POKRYTIE_BACKEND", "auto")   # auto | onnx | torch
+# fp32 первым: int8-квантованный DeBERTa заметно теряет (замер 09.12), только запасной.
+_ONNX_Файлы = ("onnx/model.onnx", "onnx/model_quantized.onnx")
 
 # Порог «покрыто» по entailment-вероятности лучшего чанка. Стартовое значение до калибровки
 # на golden (research §4.4: порог калибровать, ~80 % качество NLI на русском).
@@ -212,57 +223,130 @@ class СудьяПокрытия:
 
     Ленивая загрузка: модель не трогается, пока не позвали `скорить`. Только локальная папка
     (local_files_only=True) — в рантайме сеть не нужна, мёртвые API (402/429) не задействованы.
-    fp32 (fp16 off — mDeBERTa не поддерживает), CPU по умолчанию, CUDA если доступна.
+    Бэкенд auto: ONNX Runtime (int8) если есть onnx-веса и onnxruntime — CPU feasible на ЛМ;
+    иначе torch fp32 (fp16 off — mDeBERTa не поддерживает), CUDA если доступна.
     Для тестов судья подменяется любым объектом с `скорить(пары) -> list[float]`."""
 
     def __init__(self, папка: str | Path | None = None, устройство: str | None = None,
-                 размер_пакета: int = 8):
+                 размер_пакета: int = 8, бэкенд: str | None = None):
         self.папка = Path(папка) if папка else папка_модели()
         self.устройство = устройство
         self.устройство_факт: str | None = None
         self.размер_пакета = max(1, int(размер_пакета))
+        self.бэкенд = (бэкенд or БЭКЕНД).lower()
         self._модель = None
+        self._сессия = None
+        self._входы: set[str] = set()
+        self._бэкенд_факт: str | None = None
         self._токенизатор = None
         self._индекс_entailment: int | None = None
 
+    def _onnx_файл(self) -> Path | None:
+        for имя in _ONNX_Файлы:
+            путь = self.папка / имя
+            if путь.is_file():
+                return путь
+        return None
+
+    def _выбрать_бэкенд(self) -> tuple[str, str]:
+        """(бэкенд, причина-если-не-готов). auto: ONNX если есть файл и onnxruntime,
+        иначе torch. Явный бэкенд не переключается молча."""
+        есть_onnx = self._onnx_файл() is not None
+        есть_torch = any((self.папка / и).is_file() for и in ("model.safetensors", "pytorch_model.bin"))
+        if self.бэкенд == "onnx":
+            if not есть_onnx:
+                return "onnx", f"нет ONNX-весов ({'/'.join(_ONNX_Файлы)}): {self.папка}"
+            if importlib.util.find_spec("onnxruntime") is None:
+                return "onnx", "не установлен onnxruntime (pip install onnxruntime)"
+            return "onnx", ""
+        if self.бэкенд == "torch":
+            if not есть_torch:
+                return "torch", f"нет torch-весов (model.safetensors): {self.папка}"
+            if importlib.util.find_spec("torch") is None:
+                return "torch", "не установлен torch (pip install torch)"
+            return "torch", ""
+        if есть_onnx and importlib.util.find_spec("onnxruntime") is not None:
+            return "onnx", ""
+        if есть_torch and importlib.util.find_spec("torch") is not None:
+            return "torch", ""
+        if not есть_onnx and not есть_torch:
+            return "auto", f"в папке модели нет весов (model.safetensors/onnx): {self.папка}"
+        return "auto", ("не установлен onnxruntime/torch под имеющиеся веса "
+                        "(pip install -r requirements-pokrytie.txt)")
+
     def готовность(self) -> dict:
         """Можно ли скорить: папка, веса, токенизатор, библиотеки. БЕЗ загрузки модели и
-        БЕЗ импорта torch (дёшево, годится для проверки перед сборкой)."""
+        БЕЗ импорта torch/onnxruntime (дёшево, годится для проверки перед сборкой)."""
         причина = ""
         папка = self.папка
+        бэкенд = self.бэкенд
         if not папка.is_dir():
             причина = f"нет папки модели: {папка} (скачайте scripts/skachat_model_pokrytiya_0912.py)"
         elif not (папка / "config.json").is_file():
             причина = f"в папке модели нет config.json: {папка}"
-        elif not any((папка / и).is_file() for и in ("model.safetensors", "pytorch_model.bin")):
-            причина = f"в папке модели нет весов (model.safetensors): {папка}"
         elif not any((папка / и).is_file() for и in ("tokenizer.json", "spm.model")):
             причина = f"в папке модели нет токенизатора (spm.model/tokenizer.json): {папка}"
-        elif importlib.util.find_spec("torch") is None:
-            причина = "не установлен torch (pip install torch)"
         elif importlib.util.find_spec("transformers") is None:
             причина = "не установлен transformers>=4.13 (pip install transformers sentencepiece)"
-        return {"готов": not причина, "причина": причина, "папка": str(папка), "модель": МОДЕЛЬ_ID}
+        else:
+            бэкенд, причина = self._выбрать_бэкенд()
+        return {"готов": not причина, "причина": причина, "папка": str(папка),
+                "модель": МОДЕЛЬ_ID, "бэкенд": бэкенд}
 
     def _загрузить(self) -> None:
-        if self._модель is not None:
+        if self._модель is not None or self._сессия is not None:
             return
-        import torch
-        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+        from transformers import AutoTokenizer
         готов = self.готовность()
         if not готов["готов"]:
             raise RuntimeError(готов["причина"])
+        self._бэкенд_факт = готов["бэкенд"]
         self._токенизатор = AutoTokenizer.from_pretrained(str(self.папка), local_files_only=True)
-        self._модель = AutoModelForSequenceClassification.from_pretrained(
-            str(self.папка), local_files_only=True)          # fp32 по умолчанию, fp16 off
-        устройство = self.устройство or ("cuda" if torch.cuda.is_available() else "cpu")
-        self._модель.to(устройство)
-        self._модель.eval()
-        self.устройство_факт = устройство
-        id2label = {int(k): str(v).casefold() for k, v in self._модель.config.id2label.items()}
+        if self._бэкенд_факт == "onnx":
+            import onnxruntime as ort
+            self._сессия = ort.InferenceSession(str(self._onnx_файл()),
+                                                providers=["CPUExecutionProvider"])
+            self._входы = {i.name for i in self._сессия.get_inputs()}
+            self.устройство_факт = "cpu:onnx"
+            cfg = json.loads((self.папка / "config.json").read_text(encoding="utf-8"))
+            id2label = {int(k): str(v).casefold() for k, v in cfg.get("id2label", {}).items()}
+        else:
+            import torch
+            from transformers import AutoModelForSequenceClassification
+            self._модель = AutoModelForSequenceClassification.from_pretrained(
+                str(self.папка), local_files_only=True)      # fp32 по умолчанию, fp16 off
+            устройство = self.устройство or ("cuda" if torch.cuda.is_available() else "cpu")
+            self._модель.to(устройство)
+            self._модель.eval()
+            self.устройство_факт = устройство
+            id2label = {int(k): str(v).casefold() for k, v in self._модель.config.id2label.items()}
         self._индекс_entailment = next((i for i, l in id2label.items() if "entail" in l), None)
         if self._индекс_entailment is None:
             raise RuntimeError(f"в config модели нет класса entailment: {id2label}")
+
+    def _логиты(self, пакет: list[tuple[str, str]]):
+        """Логиты пакета на фактическом бэкенде (numpy для onnx, torch для torch)."""
+        if self._бэкенд_факт == "onnx":
+            import numpy as np
+            вход = self._токенизатор(
+                [p for p, _ in пакет], [h for _, h in пакет],
+                padding=True, truncation="only_first", max_length=МАКС_ТОКЕНОВ,
+                return_tensors="np")
+            подача = {}
+            for имя in self._входы:
+                if имя in вход:
+                    подача[имя] = вход[имя]
+                elif имя == "token_type_ids":
+                    подача[имя] = np.zeros_like(вход["input_ids"])
+            return self._сессия.run(None, подача)[0]
+        import torch
+        вход = self._токенизатор(
+            [p for p, _ in пакет], [h for _, h in пакет],
+            padding=True, truncation="only_first", max_length=МАКС_ТОКЕНОВ,
+            return_tensors="pt")
+        вход = {k: v.to(self.устройство_факт) for k, v in вход.items()}
+        with torch.no_grad():
+            return self._модель(**вход).logits.float().cpu().numpy()
 
     def скорить(self, пары: list[tuple[str, str]]) -> list[float]:
         """Пары (premise, hypothesis) → entailment-вероятности [0..1], пакетно, no_grad.
@@ -270,22 +354,17 @@ class СудьяПокрытия:
         if not пары:
             return []
         self._загрузить()
-        import torch
+        import numpy as np
         # Пакеты по длине (меньше padding — быстрее на CPU); порядок оценок сохраняется.
         порядок = sorted(range(len(пары)), key=lambda i: len(пары[i][0]) + len(пары[i][1]))
         оценки: list[float] = [0.0] * len(пары)
         for i in range(0, len(порядок), self.размер_пакета):
             индексы = порядок[i:i + self.размер_пакета]
-            пакет = [пары[j] for j in индексы]
-            вход = self._токенизатор(
-                [p for p, _ in пакет], [h for _, h in пакет],
-                padding=True, truncation="only_first", max_length=МАКС_ТОКЕНОВ,
-                return_tensors="pt")
-            вход = {k: v.to(self.устройство_факт) for k, v in вход.items()}
-            with torch.no_grad():
-                логиты = self._модель(**вход).logits
-            вероятности = torch.softmax(логиты.float(), dim=-1)[:, self._индекс_entailment]
-            for j, x in zip(индексы, вероятности.cpu()):
+            логиты = np.asarray(self._логиты([пары[j] for j in индексы]), dtype="float64")
+            логиты -= логиты.max(axis=1, keepdims=True)
+            эксп = np.exp(логиты)
+            вероятности = эксп[:, self._индекс_entailment] / эксп.sum(axis=1)
+            for j, x in zip(индексы, вероятности):
                 оценки[j] = float(x)
         return оценки
 

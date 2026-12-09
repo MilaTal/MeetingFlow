@@ -113,3 +113,30 @@ def test_калибровка_без_оценок_судьи_не_берёт_м�
     путь = tmp_path / "golden.json"
     путь.write_text(json.dumps(golden), encoding="utf-8")
     assert харнесс._калибровка(_арг(golden=str(путь))) == 1
+
+
+def test_write_build_note_без_дубля(харнесс, база, tmp_path, monkeypatch):
+    from meetflow.core import pokrytie_audio as па
+
+    class MockСудья:
+        устройство_факт = "mock"
+
+        def готовность(self):
+            return {"готов": True, "причина": "", "папка": "m", "модель": "m", "бэкенд": "mock"}
+
+        def скорить(self, пары):
+            return [0.9 if "Груз" in h else 0.1 for _, h in пары]
+
+    monkeypatch.setattr(па, "СудьяПокрытия", lambda **kw: MockСудья())
+    monkeypatch.setattr(харнесс, "ЖУРНАЛ", tmp_path / "pokrytie_audio.jsonl")
+    con = sqlite3.connect(база)
+    con.execute("INSERT INTO sources VALUES (1, 1, 'transcript', "
+                "'[00:01:00] Минеев Анатолий: Груз передан на склад сегодня.', NULL)")
+    con.commit()
+    con.close()
+    харнесс._замер(_арг(meetings="1", write_build_note=True))
+    харнесс._замер(_арг(meetings="1", write_build_note=True))  # повтор не дублирует
+    con = sqlite3.connect(база)
+    note = con.execute("SELECT build_note FROM meetings WHERE id=1").fetchone()[0]
+    con.close()
+    assert note.count("покрытие аудио:") == 1 and "0.90" in note
