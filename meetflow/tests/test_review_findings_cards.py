@@ -19,15 +19,18 @@ class Strict(MockLLM):
         return super().complete(system, user, **k)
 
 
-def test_each_major_finding_is_a_card(store, project, make_pipe):
+def test_fact_changing_finding_is_a_card(store, project, make_pipe):
+    """25.11.2026 (нормализация находок, задача B): карточку получает только то, что МЕНЯЕТ ФАКТ;
+    находка «тема» («Курск» не звучал) — справкой в findings_norm версии, не карточкой."""
     mid = store.insert("meetings", project_id=project, date="2026-10-01", label="встреча")
     p = make_pipe(ver=Strict())
     p.ingest(project, mid, "t 01.10.2026.txt", TRANSCRIPT.encode())
     rep = p.run(project, mid)
     assert rep.protocol_saved                                         # протокол сохраняется сразу
     cards = store.q("SELECT * FROM cards WHERE kind='review_finding' AND meeting_id=?", (mid,))
-    assert len(cards) == 2                                            # две существенные — две карточки
-    assert any("Курск" in c["title"] for c in cards)
+    assert len(cards) == 1 and "Срок 10.10" in cards[0]["title"]      # меняет факт — карточка
+    темы = [н for н in rep.findings_norm if н.get("type") == "тема"]
+    assert темы and "Курск" in темы[0]["issue"], "находка «тема» — справкой, не потеряна"
 
 
 def test_rerun_does_not_duplicate_finding_cards(store, project, make_pipe):
@@ -36,7 +39,7 @@ def test_rerun_does_not_duplicate_finding_cards(store, project, make_pipe):
     p.ingest(project, mid, "t 01.10.2026.txt", TRANSCRIPT.encode())
     p.run(project, mid)
     p.run(project, mid)
-    assert len(store.q("SELECT * FROM cards WHERE kind='review_finding'")) == 2
+    assert len(store.q("SELECT * FROM cards WHERE kind='review_finding'")) == 1   # факт-меняющая одна, повтор не дублирует
 
 
 class Judging(MockLLM):

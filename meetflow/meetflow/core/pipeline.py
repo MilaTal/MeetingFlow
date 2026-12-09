@@ -135,6 +135,7 @@ class RunReport:
     text_removed: list = field(default_factory=list)     # убранные предложения (до 40) — в журнал, не в документ
     tasks_returned: int = 0     # возвращены в работу после снятия прежней пересборкой (26.10.2026, как ERP)
     tasks_by_steps: str = ""    # «задачи по шагам: от модели → после стражей → … » — итог сборки, не документ
+    enrichment: dict = field(default_factory=dict)   # добивка слабых черновиков до hold (зеркало ПЛ P1-1, 09.12.2026)
     ukrupnenie: str = ""        # «укрупнение задач: …» — итог сборки (как ERP 25–26.10.2026, перенос 27.10.2026)
     obedinenie: str = ""        # «объединение и мусор: мусор 1; дополнено 2» — итог сборки (Доработка 1, 29.10.2026)
     obedinenie_log: list = field(default_factory=list)   # решения по пунктам: что, пункт, причина
@@ -1961,6 +1962,18 @@ class MeetingPipeline:
                     self.s.update("tasks", tid, assignee=who)
                     self.reg._history(tid, t["status"], t["status"], "meeting",
                                       f"исполнитель найден при пересборке: {who}")
+            # P1-1 (09.12.2026, зеркало Планёрки `obogashchenie_zadach`): кодовая добивка слабых черновиков
+            # (пусто исполнитель/срок) ДО ворот и стража — для ВСЕХ, без предела (предел 15 — только на
+            # модельный проход). Срок ставится фразой из цитаты и резолвится штатным путём ниже; исполнитель
+            # из контекста — только подтверждённый, спорное — «предположительно» в doubt_reason. Мягкий:
+            # сбой/предел — черновики как есть, сборка не блокируется. Выключатель OBOGASHCHENIE_ZADACH.
+            from . import obogashchenie_zadach
+            def _вызов_обогащения(system: str, user: str):
+                return self._call(self.gen, budget, "obogashchenie_zadach", system, user, meeting_id)
+            drafts, стат_обогащения = obogashchenie_zadach.обогатить(
+                drafts, source.text, team, leaders=meeting.get("leader"),
+                вызов=_вызов_обогащения)
+            rep.enrichment = стат_обогащения
             for d in drafts:
                 if self.memory.lookup(project_id, "not_a_task", " ".join(sorted(set(stems(d.description))))):
                     rep.skipped_by_rule += 1
@@ -3184,6 +3197,15 @@ class MeetingPipeline:
                                         {"сведено": _журнал_дедуп[:20]}, meeting_id)
                 except Exception as exc:  # noqa: BLE001 — дедуп не отменяет сохранённый протокол
                     self.step_failed(project_id, meeting_id, "Дедупликация задач", exc)
+                # P1-1 (09.12.2026, зеркало Планёрки): итог добивки слабых задач — в build_note, как timings в ПЛ.
+                if rep.enrichment.get("слабых"):
+                    _эн = (f"обогащение задач: слабых {rep.enrichment.get('слабых', 0)}"
+                           f", срок {rep.enrichment.get('срок', 0)}"
+                           f", исполнитель (Н4) {rep.enrichment.get('исполнитель_н4', 0)}"
+                           f", на модельный проход {rep.enrichment.get('слабых_модель', 0)}"
+                           + (f", вызовов {rep.enrichment.get('вызовов', 0)}" if rep.enrichment.get("вызовов") else "")
+                           + (f"; причина: {rep.enrichment.get('причина')}" if rep.enrichment.get("причина") else ""))
+                    _примечание = (_примечание + "; " + _эн).strip("; ")
                 self.s.update("meetings", meeting_id, protocol_md=protocol_md, protocol_built_at=built,
                               built_from=[s["name"] for s in srcs], build_note=_примечание)
                 # паспорт принятого протокола (12.11.2026): после пересборки сверяем числа и фразы; расхождение —
