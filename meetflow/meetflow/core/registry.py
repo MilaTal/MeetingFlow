@@ -182,8 +182,13 @@ class CardQueue:
             for c in same:
                 if json.dumps(json.loads(c["payload"] or "{}"), ensure_ascii=False, sort_keys=True) == body:
                     return c["id"]
+            # Трёхуровневый поток (09.12.2026, зеркало Планёрки card_tiers): Tier 1 — пакетный дайджест,
+            # Tier 2 — карточка человеку с дневным бюджетом 2–8; избыток → дайджест, НЕ сброс.
+            from . import card_tiers
+            tier, tier_note = card_tiers.маршрут(self.s, kind, payload, title)
             return self.s.insert("cards", project_id=project_id, meeting_id=meeting_id, kind=kind, title=title,
-                                 payload=payload or {}, status=CardStatus.OPEN.value, created_at=now())
+                                 payload=payload or {}, status=CardStatus.OPEN.value, created_at=now(),
+                                 tier=tier, tier_note=tier_note)
 
     def delete_all(self) -> tuple[int, int]:
         """Все карточки разом — тестовый режим (слово владелицы 19.11.2026: «карточки — все убрать сейчас»).
@@ -196,19 +201,25 @@ class CardQueue:
         return int(было), int(открытых)
 
     def cleanup(self, project_id: int, days: int) -> int:
-        """Нерешённые карточки старше N дней снимаются (решение 01.10, порог
-        в теме operator.card_cleanup_days; 0 — не снимать). Снятие — статус,
-        а не удаление: след остаётся."""
+        """Нерешённые карточки старше N дней — в дайджест, НЕ снимать (пересмотр 09.12.2026, P0-D/P0-10).
+
+        Порог в теме operator.card_cleanup_days / настройке card_cleanup_days; 0 — не трогать. Прежде карточка
+        закрывалась «снято по сроку» (rejected) — разбор терялся молча. Теперь строка остаётся открытой,
+        получает tier=1 (пакетный дайджест) и пометку; разбирается пакетом встреча+вид. Возвращает число перенесённых."""
         if days <= 0:
             return 0
         edge = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
         # карточки выбора и подтверждения исполнителя не снимаются сами (документ 14); «под вопросом» — тоже:
-        # задача уже в реестре, без карточки её пометку нечем снять (15.10.26, как в Планёрке)
+        # задача уже в реестре, без карточки её пометку нечем снять (15.10.26, как в Планёрке).
+        # 09.12 (фикс P0-10↔кап): held_task (задача живёт только в карточке), unknown_token (P0-11) и
+        # due_unconfirmed (срок живой задачи) по сроку не уходят вовсе; уже в дайджесте — не трогаем повторно.
         rows = self.s.q("SELECT id FROM cards WHERE project_id=? AND status='open' AND created_at < ? "
-                        "AND kind NOT IN ('technical', 'assign_person', 'confirm_person', 'task_doubt')", (project_id, edge))
+                        "AND (tier IS NULL OR tier != 1) "
+                        "AND kind NOT IN ('technical', 'assign_person', 'confirm_person', 'task_doubt', "
+                        "'held_task', 'unknown_token', 'due_unconfirmed')", (project_id, edge))
         for r in rows:
-            self.s.update("cards", r["id"], status=CardStatus.REJECTED.value, resolution="снято по сроку",
-                          resolved_at=now())
+            self.s.update("cards", r["id"], tier=1,
+                          tier_note=f"Срок {days} дн. истёк — перенесено в дайджест (открыто, пакетом; не снято)")
         return len(rows)
 
     def expire_assign(self, days: int = 7) -> int:

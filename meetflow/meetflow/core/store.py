@@ -111,7 +111,10 @@ SCHEMA: dict[str, dict[str, str]] = {
     "cards": {"id": "INTEGER PRIMARY KEY", "project_id": "INTEGER", "meeting_id": "INTEGER",
               "kind": "TEXT", "title": "TEXT", "payload": "TEXT DEFAULT '{}'",
               "status": "TEXT DEFAULT 'open'", "resolution": "TEXT DEFAULT ''",
-              "created_at": "TEXT", "resolved_at": "TEXT"},
+              "created_at": "TEXT", "resolved_at": "TEXT",
+              # трёхуровневый поток «Разбора» (09.12.2026, зеркало Планёрки card_tiers): 1 — пакетный дайджест
+              # (открыто, не в дневном бюджете), 2 — карточка человеку (бюджет 2–8). NULL — старая очередь.
+              "tier": "INTEGER", "tier_note": "TEXT DEFAULT ''"},
     "operator_rules": {"id": "INTEGER PRIMARY KEY", "project_id": "INTEGER", "kind": "TEXT", "key": "TEXT",
                        "value": "TEXT DEFAULT ''", "pending_answers": "TEXT DEFAULT '[]'",
                        "active": "INTEGER DEFAULT 0", "applied_count": "INTEGER DEFAULT 0",

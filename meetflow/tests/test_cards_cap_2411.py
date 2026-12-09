@@ -1,7 +1,8 @@
-"""Пороги карточек MeetFlow — 30 (решение владелицы 24.11.2026).
+"""Пороги карточек MeetFlow — 30 (решение владелицы 24.11.2026; пересмотр 09.12.2026).
 
-Технические сообщения: 30 самых новых открытых, остальные закрываются системно. «Разбор»: блоки «Срок» и «Задачи и
-замечания» — по 30; закрытие нейтральное (карточка rejected, протокол и задачи не меняются).
+Технические сообщения: 30 самых новых открытых, остальные закрываются системно (гигиена экрана сообщений).
+«Разбор»: блоки «Срок» и «Задачи и замечания» — по 30 карточек очереди человека; ПЕРЕСМОТР 09.12 (P0-A):
+избыток переносится в дайджест (tier=1, открыто), НЕ закрывается; held_task/task_doubt/unknown не под порогом.
 """
 from __future__ import annotations
 
@@ -45,14 +46,19 @@ def test_технические_30_самых_новых(tmp_path):
 
 
 def test_разбор_по_30_в_блоке(tmp_path):
+    """Пересмотр 09.12.2026 (P0-A): избыток переносится в дайджест (tier=1, открыто), НЕ закрывается;
+    held_task (задача живёт только в карточке) не под порогом — кап не гасит эскалацию/разбор (P0-10)."""
     _c, st, pid, mid = _клиент(tmp_path)
     срок = [_карточка(st, pid, mid, "due_unconfirmed", i, f"2026-11-24T09:{i:02d}:00") for i in range(40)]
     задачи = [_карточка(st, pid, mid, "held_task", i, f"2026-11-24T08:{i:02d}:00") for i in range(40)]
     чужая = _карточка(st, pid, mid, "assign_person", 0, "2026-11-24T07:00:00")
-    закрыто = cards_cap.разбор(st)
-    assert закрыто == 20
-    assert len(st.q("SELECT id FROM cards WHERE status='open' AND kind='due_unconfirmed'")) == 30
-    assert len(st.q("SELECT id FROM cards WHERE status='open' AND kind='held_task'")) == 30
+    перенесено = cards_cap.разбор(st)
+    assert перенесено == 10                          # только due_unconfirmed сверх 30
+    assert not st.q("SELECT id FROM cards WHERE status='rejected'")   # 0 молчаливых закрытий
+    assert len(st.q("SELECT id FROM cards WHERE status='open' AND kind='due_unconfirmed'")) == 40
+    assert len(st.q("SELECT id FROM cards WHERE kind='due_unconfirmed' AND tier=2")) == 30
+    assert len(st.q("SELECT id FROM cards WHERE kind='due_unconfirmed' AND tier=1")) == 10
+    assert len(st.q("SELECT id FROM cards WHERE status='open' AND kind='held_task'")) == 40
     assert st.get("cards", чужая)["status"] == "open"
 
 
@@ -67,11 +73,12 @@ def test_close_карточки(tmp_path):
 
 
 def test_unknown_token_не_под_порогом(tmp_path):
-    """P0-11 (08.12, зеркало Планёрки): unknown — не мусор, порог не закрывает разбор молча."""
+    """P0-11 (08.12, зеркало Планёрки): unknown — не мусор, порог не закрывает разбор молча.
+    09.12: held_task/task_doubt тоже не под порогом (фикс P0-10↔кап)."""
     _c, st, pid, mid = _клиент(tmp_path)
     unk = [_карточка(st, pid, mid, "unknown_token", i, f"2026-11-24T06:{i:02d}:00") for i in range(40)]
     задачи = [_карточка(st, pid, mid, "held_task", i, f"2026-11-24T08:{i:02d}:00") for i in range(40)]
-    закрыто = cards_cap.разбор(st)
-    assert закрыто == 10
+    перенесено = cards_cap.разбор(st)
+    assert перенесено == 0
     assert len(st.q("SELECT id FROM cards WHERE status='open' AND kind='unknown_token'")) == 40
-    assert len(st.q("SELECT id FROM cards WHERE status='open' AND kind='held_task'")) == 30
+    assert len(st.q("SELECT id FROM cards WHERE status='open' AND kind='held_task'")) == 40
