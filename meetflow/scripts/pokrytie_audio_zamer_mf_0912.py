@@ -86,6 +86,15 @@ def _текст_записи(con, meeting_id: int) -> str:
     return "\n".join(r[0] for r in строки if r[0])
 
 
+def _дописать(прежнее: str | None, строка: str, предел: int = 300) -> str:
+    """Метрика обязана поместиться целиком: если прежняя строка длинная, подрезаем её хвост,
+    а не новую метрику (находка 09.12: встреча MF 54 — покрытие срезалось truncation'ом)."""
+    прежнее = прежнее or ""
+    if len(прежнее) + 2 + len(строка) > предел:
+        прежнее = прежнее[:max(0, предел - len(строка) - 2)]
+    return ((прежнее + "; ") if прежнее else "") + строка
+
+
 def _бэкап_базы() -> Path:
     папка = БАЗА.parent / "backups"
     папка.mkdir(parents=True, exist_ok=True)
@@ -141,9 +150,8 @@ def _замер(арг) -> dict:
                 прежнее = con2.execute("SELECT build_note FROM meetings WHERE id=?",
                                        (в["meeting_id"],)).fetchone()[0] or ""
                 if "покрытие аудио:" not in прежнее:      # не дублируем при повторном замере
-                    новое = ((прежнее + "; ") if прежнее else "") + строка
                     con2.execute("UPDATE meetings SET build_note=? WHERE id=?",
-                                 (новое[:300], в["meeting_id"]))
+                                 (_дописать(прежнее, строка), в["meeting_id"]))
                     con2.commit()
                     print("  build_note дополнен")
             finally:
@@ -231,9 +239,8 @@ def _применить_отчёт(арг) -> int:
                                   (в["meeting_id"],)).fetchone()[0] or ""
             if "покрытие аудио:" in прежнее:
                 continue
-            новое = ((прежнее + "; ") if прежнее else "") + строка
             con.execute("UPDATE meetings SET build_note=? WHERE id=?",
-                        (новое[:300], в["meeting_id"]))
+                        (_дописать(прежнее, строка), в["meeting_id"]))
             записано += 1
         con.commit()
     finally:
