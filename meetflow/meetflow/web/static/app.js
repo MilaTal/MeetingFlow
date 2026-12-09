@@ -6105,6 +6105,8 @@ const CONFLICT_FIELD_LABELS = {
   agreement_replace: "Договорённость заменяет прежнюю — подтвердить",
   agreement_close: "Решение закрывает открытую запись — подтвердить",
   project_registry_question: "Вопрос по справочнику проектов",   // как Планёрка 24.10.2026 (6ac63ea)
+  // P0-11 (08.12.2026) + пакетный разбор (09.12.2026, зеркало Планёрки): unknown — на разбор, НЕ мусор
+  unknown_token: "Нет в справочнике — добавить или отклонить",
 };
 
 // Косметика 17.09.26 (жалоба) — карточки конфликтов показывали значения
@@ -8216,6 +8218,25 @@ async function loadAndRenderConflicts() {
           ${c.no_contact ? "" : `<button class="btn-sm conflict-confirm">Подтвердить — это реальный сотрудник</button>`}
           <button class="btn-sm conflict-delete">${c.no_contact ? "Не человек" : "Удалить из «Команды»"}</button>
           <button class="btn-sm conflict-reject">Пока оставить неподтверждённым</button>
+        </div>
+      </div>`;
+    }
+    if (c.field === "unknown_token") {
+      // P0-11 (08.12.2026, зеркало Планёрки): unknown — на разбор, НЕ мусор. «Добавить в справочник/алиасы» (accept)
+      // делает токен известным — в следующий раз не флагится; «Своё написание» (custom) — пара «услышано→правильно»;
+      // «Отклонить» — ошибка распознавания (память). Тело протокола молча не переписывается.
+      // Пакетный разбор (слово владелицы 09.12.2026) — флажками группы «Неизвестные слова и названия» (conflicts.js).
+      const токен = c.current_value || "";
+      const кандидат = c.proposed_value || "";
+      return `<div class="card card-output conflict-card" data-id="${c.id}" data-field="unknown_token" data-src="${esc(c.source || "")}"
+        data-proposed="${esc(кандидат)}" data-evidence="${esc(c.evidence_quote || "")}">
+        <div><b>«${esc(токен)}»</b> — нет в справочнике (не мусор)</div>
+        ${кандидат ? `<div class="page-sub" style="margin:6px 0">Кандидат: <b>${esc(кандидат)}</b></div>` : ""}
+        ${c.evidence_quote ? `<div class="page-sub cf-why" style="margin:8px 0">${esc(c.evidence_quote)}</div>` : ""}
+        <div class="hstack" style="margin-top:12px">
+          <button class="btn-sm btn-primary conflict-accept">Добавить в справочник/алиасы</button>
+          <button class="btn-sm conflict-custom">Своё написание</button>
+          <button class="btn-sm conflict-reject" title="Токен запомнится как ошибка распознавания — в следующий раз не флагится">Отклонить как ошибку распознавания</button>
         </div>
       </div>`;
     }

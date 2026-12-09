@@ -73,6 +73,20 @@ class BatchIn(InModel):
     action: str
 
 
+class ConflictBatchIn(InModel):
+    """Пакетный разбор карточек (слово владелицы 09.12.2026, зеркало Планёрки POST /task-conflicts/batch).
+
+    Одно действие на несколько карточек; каждая решается тем же кодом, что поодиночке (`decide_card` →
+    `/api/cards/{id}/resolve`): unknown_token → справочник/алиасы/память (`registry.подтвердить_unknown` /
+    `отклонить_unknown`), задача «под вопросом» → подтверждение/снятие, поля задачи → применение значения.
+    `вид` — отбор по kind карточки. Права — как у одиночного разбора (администратор)."""
+    ids: list[int] = Field(default_factory=list, max_length=500)
+    action: str                                   # accept | reject | custom | close
+    custom_value: str | None = Field(default=None, max_length=2000)
+    вид: str | None = None
+    note: str | None = Field(default=None, max_length=1000)
+
+
 class ToTaskIn(InModel):
     description: str | None = Field(default=None, max_length=2000)
     responsible: str | None = Field(default=None, max_length=300)
@@ -162,6 +176,14 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
             # P0-5 (29.11): истёкшее «Возможное поручение» без адресата — человек решает «в задачу» / «не задача».
             out.update(current_value=p.get("text") or c["title"], proposed_value="в задачу",
                        evidence_quote=p.get("quote") or "", answers=["accept", "reject"])
+        elif kind == "unknown_token":
+            # P0-11 (08.12.2026, зеркало Планёрки): unknown — на разбор, НЕ мусор. Токен и кандидат — из payload;
+            # три ответа, как у одиночного разбора (`/api/cards/{id}/resolve`): добавить в справочник/алиасы (accept),
+            # своё написание (custom), отклонить как ошибку распознавания (reject). Пакет — POST /task-conflicts/batch.
+            кандидаты = p.get("кандидаты") or []
+            out.update(current_value=p.get("токен") or c["title"],
+                       proposed_value=(кандидаты[0].get("канон") if кандидаты else None),
+                       evidence_quote=p.get("текст") or "", answers=["accept", "reject", "custom"])
         else:
             out.update(current_value=c["title"], answers=["reject"])
         return out
@@ -223,7 +245,10 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
             # 24.11.2026, решение владелицы: «просто закрыть без корректировок протокола». Карточка уходит из очереди
             # (`rejected`), но протокол, задачи и правила памяти не меняются — в отличие от `reject` у замечания, который
             # удаляет карточку. Пересборка встречи тоже не ставится.
-            return resolve(c["id"], u, CardStatus.REJECTED, resolution="Закрыто системно — без правки протокола")
+            # Нейтрально через `cards.resolve`, НЕ через `resolve_card`: тот трактует REJECTED по виду (unknown_token →
+            # «отклонить» пишет мусор, task_doubt → снятие задачи), а закрытие ничего не меняет (зеркало Планёрки, 09.12).
+            pipe.cards.resolve(c["id"], CardStatus.REJECTED, "Закрыто системно — без правки протокола")
+            return store.get("cards", c["id"])
         if kind == "possible_no_addressee":
             # P0-5 (29.11): решение по истёкшему «Возможному» без адресата. Строка уже ИСТЕКЛО — обход проверить_открыта:
             # «в задачу» заводит задачу встречи, «не задача» закрывает строку (зеркало Планёрки/ERP).
@@ -334,7 +359,10 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
                 if kind in ("assign_person", "department_mismatch") and p.get("task_id"):
                     rebuild_after_task(c, p.get("task_id"), "исполнитель задачи уточнён — пересборка протокола", who)
                 return store.get("cards", c["id"])
-            return resolve(c["id"], u, CardStatus.ACCEPTED, resolution=val)
+            # unknown_token: «своё написание» — подтверждённая пара «услышано→правильно»; action=custom, чтобы
+            # resolve_card взял канон из resolution (иначе канон терялся — зеркало Планёрки, пакетный разбор 09.12).
+            return resolve(c["id"], u, CardStatus.ACCEPTED, resolution=val,
+                           action="custom" if kind == "unknown_token" else "")
         raise HTTPException(400, "Неизвестное действие")
 
     @r.patch("/task-conflicts/{cid}")
@@ -348,6 +376,52 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
         out = decide_card(c, payload, u)
         fresh = store.get("cards", cid)
         return conflict_out(fresh) if fresh else {**conflict_out(c), "status": out.get("status", "rejected")}
+
+    @r.post("/task-conflicts/batch")
+    def batch_conflicts(payload: ConflictBatchIn, request: Request):
+        """Пакетный разбор карточек: одно действие на несколько номеров (зеркало Планёрки, 09.12.2026).
+
+        Идемпотентно: уже закрытая карточка пропускается (`skipped`), повтор не применяет решение второй раз.
+        Каждая карточка решается тем же `decide_card`, что одиночный PATCH (транзакция `store.tx()` внутри разбора);
+        неудача одной не останавливает остальные — итог словами (`errors`). Системное сообщение о пакетном действии —
+        сколько и какие (`ctx.sys_msg`). Пересборку встречи ставит сам разбор карточки (очередь схлопывает повторы)."""
+        u = ctx.need_admin(request)
+        if payload.action not in ("accept", "reject", "custom", "close"):
+            raise HTTPException(400, "Действие пакета: принять, оставить как есть, своё значение или закрыть.")
+        if payload.action == "custom" and not (payload.custom_value or "").strip():
+            raise HTTPException(422, "Впишите своё значение — поле пустое.")
+        ids = list(dict.fromkeys(payload.ids))         # повторы номеров не решают карточку дважды
+        сделано: list[int] = []
+        пропущено: list[int] = []
+        ошибки: list[str] = []
+        по_видам: dict[str, int] = {}
+        for номер in ids:
+            c = store.get("cards", номер)
+            if not c:
+                ошибки.append(f"№{номер}: карточка не найдена")
+                continue
+            if payload.вид and c["kind"] != payload.вид:
+                ошибки.append(f"№{номер}: вид «{c['kind']}», пакет для вида «{payload.вид}»")
+                continue
+            if c["status"] != "open":
+                пропущено.append(номер)                # идемпотентность: решение уже есть
+                continue
+            kind = c["kind"]
+            try:
+                decide_card(c, ConflictIn(action=payload.action, custom_value=payload.custom_value), u)
+                сделано.append(номер)
+                по_видам[kind] = по_видам.get(kind, 0) + 1
+            except HTTPException as exc:
+                ошибки.append(f"№{номер}: {exc.detail}")
+            except (ValueError, KeyError) as exc:
+                ошибки.append(f"№{номер}: {exc}")
+        if сделано:
+            виды_словами = ", ".join(f"{k}: {n}" for k, n in sorted(по_видам.items(), key=lambda x: (-x[1], x[0])))
+            ctx.sys_msg(f"«Разбор»: пакетное решение — {len(сделано)} карточек",
+                        f"Действие: {payload.action}. Кто: {ctx.name(u)}. По видам: {виды_словами}. "
+                        "Номера: " + ", ".join(f"№{n}" for n in сделано[:300]), "razbor")
+        return {"done": len(сделано), "total": len(ids), "skipped": len(пропущено), "errors": ошибки,
+                "ids": сделано, "by_kind": по_видам}
 
     # ------------------------------------------------------------------ одна очередь «Разбора»
     def expires(created: str | None) -> tuple[str | None, bool]:

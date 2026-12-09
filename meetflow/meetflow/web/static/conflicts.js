@@ -14,6 +14,8 @@ const КОНФЛИКТ_ВИДЫ = {
   review: { label: "Замечания проверки", ico: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4"/></svg>' },
   // Реестр договорённостей — своей группой, как в Планёрке (решения владелицы 21.10.2026, пункт 5)
   agree: { label: "Договорённости", ico: "" },
+  // P0-11 (08.12.2026) + пакетный разбор (09.12.2026, зеркало Планёрки): unknown-токены — своей группой, НЕ под порогом 30
+  unknown: { label: "Неизвестные слова и названия", ico: "" },
   task: { label: "Задачи", ico: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 7l2 2 3-3M4 15l2 2 3-3M12 8h8M12 16h8"/></svg>' },
   // «Говорящий N» без подтверждённого ФИО (решение владельца 17.10.26): решить по такой карточке нельзя — группа последней;
   // карточки не удаляются. С 27.10.2026 (решение владелицы) группа открыта по умолчанию
@@ -23,10 +25,12 @@ const КОНФЛИКТ_ВИДЫ = {
 КОНФЛИКТ_ВИДЫ.question.ico = КОНФЛИКТ_ВИДЫ.task.ico;
 КОНФЛИКТ_ВИДЫ.voicewait.ico = КОНФЛИКТ_ВИДЫ.voice.ico;
 КОНФЛИКТ_ВИДЫ.agree.ico = КОНФЛИКТ_ВИДЫ.review.ico;
+КОНФЛИКТ_ВИДЫ.unknown.ico = КОНФЛИКТ_ВИДЫ.review.ico;
 
 function конфликтВид(card) {
   const f = card.dataset.field || "", src = card.dataset.src || "";
   if ((window.конфликтыДанные || new Map()).get(String(card.dataset.id))?.voice_wait) return "voicewait";
+  if (f === "unknown_token") return "unknown";   // P0-11: unknown — своей группой (пакетный разбор 09.12)
   if (f === "ungrounded_task") return "question";
   if (f.startsWith("agreement_")) return "agree";
   if (src === "review_finding" || f === "external_unheard") return "review";   // внешний без звучания (24.10.2026) — к замечаниям
@@ -227,6 +231,15 @@ function перестроитьКонфликты() {
     card.insertAdjacentHTML("afterbegin", `<span class="cf-ico" aria-hidden="true">${КОНФЛИКТ_ВИДЫ[вид].ico}</span>`);
     конфликтВопрос(card, (window.конфликтыДанные || new Map()).get(String(card.dataset.id)));
     конфликтСтолбец(card);
+    // Пакетный разбор (слово владелицы 09.12.2026, зеркало Планёрки): флажок у каждой карточки —
+    // «Подтвердить / Отклонить / Применить канон выбранные» в любом блоке (конфликтПакет ниже).
+    const act = card.querySelector(".cf-act");
+    if (act && !act.querySelector(".cf-check")) {
+      const подпись = document.createElement("label");
+      подпись.className = "rz-card-pick";
+      подпись.innerHTML = '<input type="checkbox" class="cf-check" aria-label="Выбрать карточку для пакетного решения"> в пакет';
+      act.prepend(подпись);
+    }
   });
   // Группы по видам, каждая свёрнута до заголовка с числом карточек и открывается щелчком; по умолчанию открыта первая
   // непустая (решение владельца 13.10.26 для обеих систем). В открытой группе — карточек по высоте окна и «Показать все»:
@@ -256,10 +269,83 @@ function перестроитьКонфликты() {
       if (откр) { конфликтыОткрыты.add(k); тело._поОкну?.(); } else конфликтыОткрыты.delete(k);
     });
     конфликтЗакрытьВсе(г);
+    конфликтПакет(г, k);
     return г;
   });
   $list.replaceChildren(...группы);
   свернутьДлинныеСписки($list);
+}
+
+// Пакетный разбор (слово владелицы 09.12.2026, зеркало Планёрки POST /task-conflicts/batch): отметить карточки
+// флажками и решить разом — «Подтвердить выбранные» / «Отклонить выбранные» / «Применить канон выбранные». Для unknown —
+// «Добавить в справочник» / «Отклонить как ошибку распознавания». Один запрос на пакет; каждая карточка решается тем же
+// кодом, что поодиночке (идемпотентно, неудача одной не останавливает остальные). Счётчик выбранных и «Выделить все».
+function конфликтПакет(секция, вид) {
+  const тело = секция.querySelector(".cf-group-body");
+  if (!тело) return;
+  const всеКарточки = () => [...тело.querySelectorAll(".conflict-card[data-id]")];
+  if (!всеКарточки().length) return;
+  const неизвестные = вид === "unknown";
+  const сКаноном = ["due", "task", "person", "question", "agree", "unknown", "review"].includes(вид);
+  const подписьПринять = неизвестные ? "Добавить в справочник — выбранные" : "Подтвердить выбранные";
+  const подписьОтклонить = неизвестные ? "Отклонить как ошибку распознавания — выбранные" : "Отклонить выбранные";
+  секция.querySelector(".cf-group-head").insertAdjacentHTML("afterend",
+    `<div class="cf-close-all-row cf-batch-row" style="flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-start">
+      <button type="button" class="btn-link cf-pick-all">Выделить все</button>
+      <span class="page-sub cf-batch-n" aria-live="polite">Выбрано: 0</span>
+      <button type="button" class="btn-sm btn-primary cf-accept-picked" disabled>${подписьПринять}</button>
+      <button type="button" class="btn-sm cf-reject-picked" disabled>${подписьОтклонить}</button>
+      ${сКаноном ? '<button type="button" class="btn-sm cf-custom-picked" disabled>Применить канон выбранные</button>' : ""}</div>`);
+  const выбранные = () => всеКарточки().filter(к => к.querySelector(".cf-check")?.checked);
+  const кнопки = [...секция.querySelectorAll(".cf-accept-picked, .cf-reject-picked, .cf-custom-picked")];
+  const счётчик = секция.querySelector(".cf-batch-n");
+  const обновитьСчёт = () => {
+    const n = выбранные().length;
+    if (счётчик) счётчик.textContent = `Выбрано: ${n}`;
+    кнопки.forEach(б => { б.disabled = n === 0; });
+  };
+  тело.querySelectorAll(".cf-check").forEach(ч => ч.addEventListener("change", обновитьСчёт));
+  секция.querySelector(".cf-pick-all").addEventListener("click", () => {
+    const карточки = всеКарточки();
+    const все = карточки.length > 0 && карточки.every(к => к.querySelector(".cf-check")?.checked);
+    карточки.forEach(к => { const ч = к.querySelector(".cf-check"); if (ч) ч.checked = !все; });
+    обновитьСчёт();
+  });
+  const отправитьПакет = async (действие, слово, значение = null) => {
+    const цели = выбранные();
+    if (!цели.length) return;
+    try {
+      const итог = await api("/task-conflicts/batch", { method: "POST",
+        json: { ids: цели.map(к => Number(к.dataset.id)), action: действие, custom_value: значение } });
+      await loadAndRenderConflicts();
+      const ошибки = итог.errors || [];
+      toast(`${слово}: ${итог.done} из ${цели.length}` + (итог.skipped ? ` (уже решено: ${итог.skipped})` : "")
+        + (ошибки.length ? `. ${ошибки.slice(0, 3).join("; ")}` : ""), ошибки.length > 0);
+    } catch (err) { toast(err.message, true); }
+  };
+  const пакет = (действие, слово) => async () => {
+    const цели = выбранные();
+    if (!цели.length) { toast("Отметьте карточки флажками — решатся только отмеченные"); return; }
+    if (!(await confirmDialog(`${слово} — ${цели.length} отмеченных карточек группы?`, слово))) return;
+    await отправитьПакет(действие, слово);
+  };
+  секция.querySelector(".cf-accept-picked").addEventListener("click", пакет("accept", неизвестные ? "Добавить в справочник" : "Подтвердить"));
+  секция.querySelector(".cf-reject-picked").addEventListener("click", пакет("reject", неизвестные ? "Отклонить как ошибку распознавания" : "Отклонить"));
+  const канон = секция.querySelector(".cf-custom-picked");
+  if (канон) канон.addEventListener("click", () => {
+    const цели = выбранные();
+    if (!цели.length) { toast("Отметьте карточки флажками — канон применится только к отмеченным"); return; }
+    const ov = openModal("Применить канон к выбранным", `
+      <div class="page-sub" style="margin-bottom:8px">Одно значение применится ко всем отмеченным карточкам (${цели.length}).${неизвестные ? " Для неизвестных слов канон — правильное написание; если у каждого слова свой кандидат, используйте «Добавить в справочник» — он берёт кандидата каждой карточки." : ""}</div>
+      <div class="field"><label>Значение</label><input type="text" id="cf-batch-custom" style="width:100%" autocomplete="off"></div>
+    `, async (o) => {
+      const v = o.querySelector("#cf-batch-custom").value.trim();
+      if (!v) throw new Error("Введите значение");
+      await отправитьПакет("custom", "Применить канон", v);
+    });
+    ov.querySelector("#cf-batch-custom").focus();
+  });
+  обновитьСчёт();
 }
 
 const _конфликтыПрежние = loadAndRenderConflicts;
