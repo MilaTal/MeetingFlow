@@ -46,7 +46,7 @@ def база(tmp_path, харнесс, monkeypatch):
 def _арг(**kw):
     base = dict(meetings=None, last=20, all=False, threshold=0.5, limit_pairs=12000, batch=8,
                 out=None, init_golden=None, init_golden_structure=None, golden=None,
-                write_build_note=False)
+                write_build_note=False, apply_report=None)
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -140,3 +140,21 @@ def test_write_build_note_без_дубля(харнесс, база, tmp_path, 
     note = con.execute("SELECT build_note FROM meetings WHERE id=1").fetchone()[0]
     con.close()
     assert note.count("покрытие аудио:") == 1 and "0.90" in note
+
+
+def test_apply_report_в_build_note_без_повтора(харнесс, база, tmp_path):
+    отчёт = {"встречи": [{"состояние": "ок", "meeting_id": 1, "покрытие": 0.9,
+                          "утверждения": [{"текст": "Груз передан на склад сегодня.",
+                                           "оценка": 0.9, "покрыто": True}],
+                          "непокрытые": []},
+                         {"состояние": "нет_модели", "meeting_id": 2}]}
+    путь = tmp_path / "report.json"
+    путь.write_text(json.dumps(отчёт, ensure_ascii=False), encoding="utf-8")
+    assert харнесс._применить_отчёт(_арг(apply_report=str(путь))) == 0
+    харнесс._применить_отчёт(_арг(apply_report=str(путь)))  # повтор не дублирует
+    con = sqlite3.connect(база)
+    note = con.execute("SELECT build_note FROM meetings WHERE id=1").fetchone()[0]
+    note2 = con.execute("SELECT build_note FROM meetings WHERE id=2").fetchone()[0]
+    con.close()
+    assert note.count("покрытие аудио:") == 1 and "0.90" in note
+    assert note2 is None  # не-ок состояния не пишутся

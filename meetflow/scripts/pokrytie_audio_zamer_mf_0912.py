@@ -215,6 +215,33 @@ def _калибровка(арг) -> int:
     return 0
 
 
+def _применить_отчёт(арг) -> int:
+    """Дописать строки покрытия из готового JSON-отчёта в meetings.build_note —
+    без повторного замера. Бэкап базы делается в главное(). Повтор не дублирует строку."""
+    from meetflow.core import pokrytie_audio as па
+    отчёт = json.loads(Path(арг.apply_report).read_text(encoding="utf-8"))
+    con = _подключить_базу(только_чтение=False)
+    записано = 0
+    try:
+        for в in отчёт.get("встречи", []):
+            if в.get("состояние") != "ок" or not в.get("meeting_id"):
+                continue
+            строка = па.строка_покрытия(в, предел=140)
+            прежнее = con.execute("SELECT build_note FROM meetings WHERE id=?",
+                                  (в["meeting_id"],)).fetchone()[0] or ""
+            if "покрытие аудио:" in прежнее:
+                continue
+            новое = ((прежнее + "; ") if прежнее else "") + строка
+            con.execute("UPDATE meetings SET build_note=? WHERE id=?",
+                        (новое[:300], в["meeting_id"]))
+            записано += 1
+        con.commit()
+    finally:
+        con.close()
+    print(f"build_note дополнен у {записано} встреч (отчёт {арг.apply_report})")
+    return 0
+
+
 def главное() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     _env_из_env_local()
@@ -232,13 +259,16 @@ def главное() -> int:
     разбор.add_argument("--golden", help="размеченный golden-файл → калибровка порога (sweep F1)")
     разбор.add_argument("--write-build-note", action="store_true",
                         help="дописать строку покрытия в meetings.build_note (с бэкапом базы)")
+    разбор.add_argument("--apply-report", help="готовый JSON-отчёт замера → build_note без повторного замера")
     арг = разбор.parse_args()
     if арг.threshold is None:
         from meetflow.core import pokrytie_audio as па
         арг.threshold = па.ПОРОГ_ПОКРЫТО
-    if арг.write_build_note:
+    if арг.write_build_note or арг.apply_report:
         копия = _бэкап_базы()
         print(f"бэкап базы до записи: {копия}")
+    if арг.apply_report:
+        return _применить_отчёт(арг)
     if арг.golden:
         return _калибровка(арг)
     _замер(арг)

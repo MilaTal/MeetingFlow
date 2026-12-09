@@ -9,7 +9,7 @@
 # Версии не закреплены намеренно: torch ставится под машину (CPU/CUDA). На текущей ЛМ
 # проверено: Python 3.14, torch 2.14.1+cpu, transformers 5.27.0, sentencepiece 0.2.3,
 # huggingface_hub 2.6.0, onnxruntime 1.29.0; GPU нет (VMware SVGA, Xeon E5-2640 v4).
-# Основной CPU-путь — ONNX Runtime fp32 (torch-CPU на этой ЛМ ~10 с/пара, неfeasible);
+# Основной CPU-путь — ONNX Runtime fp32 (torch-CPU на этой ЛМ ~10 с/пара, по времени нереалистичен);
 # torch остаётся fallback/GPU-путь. fp16 НЕ включать (mDeBERTa не поддерживает).
 torch
 transformers>=4.13
