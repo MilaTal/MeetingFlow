@@ -304,7 +304,10 @@ class СудьяПокрытия:
         self._токенизатор = AutoTokenizer.from_pretrained(str(self.папка), local_files_only=True)
         if self._бэкенд_факт == "onnx":
             import onnxruntime as ort
-            self._сессия = ort.InferenceSession(str(self._onnx_файл()),
+            # 8 потоков быстрее 16 на ЛМ (2 сокета, spin/NUMA; замер 09.12: 3.3 vs 1.4 пар/с).
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = max(1, min(8, os.cpu_count() or 8))
+            self._сессия = ort.InferenceSession(str(self._onnx_файл()), so,
                                                 providers=["CPUExecutionProvider"])
             self._входы = {i.name for i in self._сессия.get_inputs()}
             self.устройство_факт = "cpu:onnx"
