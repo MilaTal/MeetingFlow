@@ -1,0 +1,16 @@
+# P1-6 (09.12.2026): локальный судья покрытия протокола против АУДИО — отдельный набор.
+#
+# Почему не в основном requirements.txt: без этих пакетов система работает целиком, судья
+# покрытия честно отвечает «нет_модели» (pokrytie_audio.готовность()) и сборку не роняет.
+# Ставится отдельно на машину офлайн-замера (не per-request):
+#     pip install -r requirements-pokrytie.txt
+#     python -I scripts/skachat_model_pokrytiya_0912.py
+#
+# Версии не закреплены намеренно: torch ставится под машину (CPU/CUDA). На текущей ЛМ
+# проверено: Python 3.14, torch 2.14.1+cpu, transformers 5.27.0, sentencepiece 0.2.3,
+# huggingface_hub 2.6.0; GPU нет (VMware SVGA) — CPU feasible, офлайн-пакет после сборки.
+# fp16 НЕ включать (mDeBERTa не поддерживает), transformers>=4.13.
+torch
+transformers>=4.13
+sentencepiece
+huggingface_hub
