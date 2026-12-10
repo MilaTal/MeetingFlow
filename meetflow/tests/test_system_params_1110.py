@@ -215,13 +215,15 @@ def test_thresholds_overdue_highlight_and_card_cleanup(client):
 
 def test_card_cleanup_reads_screen_threshold(client):
     st = client.app.state.store
-    cid = client.app.state.pipe.cards.open(client.pid, "held_task", "старая карточка", {})
+    # 09.12.2026 (пересмотр карточек): чистка по порогу с экрана переносит в дайджест (tier=1), не снимает
+    cid = client.app.state.pipe.cards.open(client.pid, "missing_meeting", "старая карточка", {})
     st.update("cards", cid, created_at=(datetime.now() - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%S"))
     st.set_setting("card_cleanup_days", 5)
     mid = st.insert("meetings", project_id=client.pid, date="2026-10-01", label="в")
     client.app.state.pipe.ingest(client.pid, mid, "t 01.10.2026.txt", TRANSCRIPT.encode())
     client.app.state.pipe.run(client.pid, mid)
-    assert st.get("cards", cid)["status"] == "rejected"
+    c = st.get("cards", cid)
+    assert c["status"] == "open" and c["tier"] == 1, "перенесено в дайджест по порогу с экрана, не снято"
 
 
 def test_backup_now_and_data_state_and_static(client):

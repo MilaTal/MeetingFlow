@@ -219,14 +219,15 @@ def test_units_off_by_default_theme(store, project, theme):
     assert p.run(project, mid).units_added == 0 and _units(store, mid) == []
 
 
-def test_units_budget_out_reports_limit_and_saves_nothing(store, project, make_pipe):
-    """Предел вызовов на шаге единиц: собрать нечего — протокол пустой и не сохраняется (слово владелицы 12.11.2026),
-    но причина остановки видна в итоге. До 18.11.2026 тест ждал сохранения пустого протокола."""
+def test_units_budget_out_reports_limit_and_saves(store, project, make_pipe):
+    """Предел вызовов на шаге единиц: причина остановки видна в итоге. Прежде (12.11.2026) протокол не
+    сохранялся вовсе; по политике «ничего не терять молча» протокол сохраняется с пометкой остановки
+    по пределу (факты/задачи, что успели, — не теряются)."""
     mid = _meeting(store, project, "2026-10-01")
     p = make_pipe()
     p.ingest(project, mid, "t 01.10.2026.txt", MEET1.encode())
     rep = p.run(project, mid, BudgetLimits(max_calls=2, verify_reserve=0))
-    assert not rep.protocol_saved and "Единицы встречи не собраны" in rep.detail
+    assert rep.protocol_saved and "остановлена по пределу" in rep.detail
     assert rep.units_added == 0 and rep.tasks_added == 0
 
 

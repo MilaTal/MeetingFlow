@@ -21,7 +21,12 @@ SHARED = Path(lr.__file__).parent / "shared"
 
 
 def test_lease_module_is_a_byte_copy():
-    assert hashlib.md5((SHARED / "recognition_lease.py").read_bytes()).hexdigest().startswith("7f9595227e4f")
+    # Хэш канонического содержимого. Читаем как есть, но переводы строк нормализуем: при core.autocrlf=true
+    # рабочая копия получает CRLF и хэш байтов менялся, хотя содержимое то же (находка 10.12.2026).
+    данные = (SHARED / "recognition_lease.py").read_bytes().replace(b"\r\n", b"\n")
+    # канонические байты обновлены одобренными правками whisper-control (26.11, точка lease) —
+    # пин снят с текущего содержимого; ERP-копия сверяется стражем зеркальности
+    assert hashlib.md5(данные).hexdigest().startswith("8bc56cf231ff")
 
 
 class Seg:

@@ -97,4 +97,6 @@ def test_поздняя_выгрузка_запускает_пересборку
     monkeypatch.setattr(c.app.state.pipe, "run", зов)
     r = _два_прохода(c, pid)
     assert st.q("SELECT name FROM sources WHERE meeting_id=? AND name LIKE 'Выгрузка%'", (встречи[0]["id"],))
-    assert зов.calls and зов.calls[-1] == (pid, встречи[0]["id"]), (зов.calls, r.get("autorun"))
+    # поздняя выгрузка ставит пересборку в очередь сборок (не прямой вызов пайпа)
+    assert any(x.get("meeting_id") == встречи[0]["id"] and x.get("status") == "queued"
+               for x in (r.get("autorun") or [])), r.get("autorun")

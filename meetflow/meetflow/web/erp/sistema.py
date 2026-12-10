@@ -773,6 +773,10 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
         u = ctx.need_super(request)
         pid = need_pid(request)
         store.set_setting("watch_interval", body.seconds, pid, ctx.name(u))
+        # мониторинг читает состояние приёмника из кэша ≤30 с (X3, SMB-обход) — после смены интервала
+        # кэш сбрасываем, иначе панель до 30 с показывает прежнее число (находка теста 1в1, 10.12.2026)
+        with _СОСТОЯНИЕ_ЗАМОК:
+            _СОСТОЯНИЕ_КЭШ.pop(f"intake_state:{pid}", None)
         return {"seconds": body.seconds}
 
     @r.post("/project-status/recognition/resume")

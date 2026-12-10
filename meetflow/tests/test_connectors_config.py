@@ -97,8 +97,11 @@ def test_asr_leaves_media_for_pipeline_to_remove(monkeypatch, tmp_path, asr_rout
     assert doc.meta["media_path"] == str(f)
 
 
-def test_pipeline_removes_media_after_saving(store, project, meeting, make_pipe, tmp_path, asr_route):
-    from meetflow.connectors.asr_whisper import WhisperLocalASR
+def test_pipeline_defers_media_removal_until_voices(store, project, meeting, make_pipe, tmp_path, asr_route):
+    """Двухэтапный разбор (12.11.2026): голоса идут ФОНОМ после протокла, запись на диске нужна шагу голосов —
+    при ingest она НЕ удаляется (keep_media, voices_deferred), состояние «ждут голоса (потом)». Удаление
+    («запись распознана, файл удалён») делает шаг голосов после разбора; сбой голосов файл сохраняет (09.11)."""
+    import json as _json
 
     class Seg:
         start, text = 1, "Петрова Анастасия, подготовьте регламент склада"
@@ -111,8 +114,12 @@ def test_pipeline_removes_media_after_saving(store, project, meeting, make_pipe,
     f = tmp_path / "rec 01.10.2026.mp4"
     f.write_bytes(b"x")
     r = p.ingest(project, meeting, f.name, path=f)
-    assert r["status"] == "ok" and not f.exists()
-    assert store.get("sources", r["source_id"])["removed_reason"] == "запись распознана, файл удалён"
+    assert r["status"] == "ok"
+    src = store.get("sources", r["source_id"])
+    assert f.exists(), "голоса пойдут фоном — запись нужна им, не удаляется при ingest"
+    meta = _json.loads(src["meta"])
+    assert meta.get("keep_media") is True and meta.get("media_path"), "запись оставлена шагу голосов"
+    assert "голос" in (src.get("voice_state") or ""), (src.get("voice_state"), meta.get("voices_deferred"))
 
 
 def test_asr_duration_window(tmp_path, asr_route):

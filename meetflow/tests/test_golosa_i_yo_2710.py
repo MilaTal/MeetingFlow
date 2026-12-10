@@ -44,8 +44,10 @@ def env(tmp_path, monkeypatch):
         {"imya": "", "klastery": [_klaster("Тихонов Денис", "Широков Павел Игоревич", True),
                                   _klaster("Королев Петр"), _klaster("Неизвестный Человек")]}],
         "klasterov": 3, "bez_materiala": 0})
+    # ручка передаёт team_uid (связь с «Командой» для отпечатков) — заглушка принимает его (10.12.2026)
     monkeypatch.setattr(voice_review, "primenit",
-                        lambda base, ids, decision, name, kto="": calls.append((decision, name)) or
+                        lambda base, ids, decision, name, kto="", team_uid=None:
+                        calls.append((decision, name)) or
                         {"razobrano": len(ids), "otryvkov_udaleno": 0, "klastery": []})
     c.calls = calls
     return c

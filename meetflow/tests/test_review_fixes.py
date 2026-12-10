@@ -225,11 +225,22 @@ def test_r22_media_deleted_only_after_source_saved(store, project, meeting, make
 
 
 def test_cards_dedup_and_cleanup(store, project):
+    """Дедуп карточек по (kind, title) + политика чистки 09.12.2026 (пересмотр карточек, 0 молчаливых
+    закрытий): held_task по сроку не уходит вовсе (задача живёт только в карточке, фикс P0-10↔кап);
+    обычные карточки старше N дней переносятся в дайджест (tier=1, открыты), а не rejected."""
     q = CardQueue(store)
     a = q.open(project, "held_task", "x", {"k": 1}, 1)
     assert q.open(project, "held_task", "x", {"k": 1}, 1) == a
     store.update("cards", a, created_at="2000-01-01T00:00:00")
-    assert q.cleanup(project, days=3) == 1 and q.list(project) == []
+    assert q.cleanup(project, days=3) == 0, "held_task чисткой не трогается"
+    assert store.get("cards", a)["status"] == "open"
+    # tier=1 назначается при открытии (уже в дайджесте — чистка не трогает повторно); для чистки берём
+    # карточку человека (tier=2): по сроку она тоже переносится в дайджест, но не снимается
+    b = q.open(project, "missing_meeting", "y", {"k": 2}, 1)
+    store.update("cards", b, created_at="2000-01-01T00:00:00", tier=2)
+    assert q.cleanup(project, days=3) == 1, "старая карточка человека перенесена в дайджест"
+    c = store.get("cards", b)
+    assert c["status"] == "open" and c["tier"] == 1 and "дайджест" in (c["tier_note"] or "")
 
 
 def test_registry_search_cyrillic_case(store, project):

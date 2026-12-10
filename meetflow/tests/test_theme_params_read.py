@@ -17,7 +17,9 @@ def test_card_cleanup_days_is_applied(store, project, make_pipe):
     p = make_pipe()
     p.ingest(project, mid, "t 01.10.2026.txt", TRANSCRIPT.encode())
     p.run(project, mid)
-    assert store.get("cards", held)["status"] == "rejected"           # снята по сроку
+    # 09.12.2026 (пересмотр карточек): held_task чисткой не трогается вовсе (0 молчаливых закрытий)
+    held_card = store.get("cards", held)
+    assert held_card["status"] == "open" and held_card["tier"] is None
     # 05.11.2026: карточка выбора исполнителя тоже истекает — через 7 дней, как в ERP (решение владелицы 25.10.2026)
     assert store.get("cards", keep)["status"] == "rejected"
     assert "срок карточки 7 дней" in (store.get("cards", keep)["resolution"] or "")
