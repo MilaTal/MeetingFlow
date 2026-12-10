@@ -453,6 +453,44 @@ def _unknown_карточки(cards, store, project_id: int, meeting_id: int, pr
     return n
 
 
+def люди_с_общей_командой(локальные: list[str]) -> list[str]:
+    """P1-5 шаг 2, потребитель №2 (10.12.2026, зеркало Планёрки): к «Команде» проекта добавляются
+    люди общей «Команды» (TEAM_SHARED), которых в локальной нет — для приведения имён (уменьшительные/
+    падежи → полное ФИО). Ключ — нормализованные фамилия+имя; дедуп с локальными (локальная форма
+    главнее). Только подтверждённые человеком, не внешние; выключатель TEAM_SHARED уважается;
+    сбой/нет файла — локальный список без изменений. Модули privedenie_imen/identity — байт-близнецы,
+    не меняются: расширяется только вход."""
+    try:
+        from ..connectors import team_shared as _тш
+        if not _тш._enabled():
+            return list(локальные)
+        путь = _тш.shared_path()
+        if not (путь and путь.is_file()):
+            return list(локальные)
+        import sqlite3 as _sq
+        итог = list(локальные)
+        _есть: set[str] = set()
+        for _фио in итог:
+            _части = str(_фио or "").lower().replace("ё", "е").split()
+            _есть.add(" ".join(_части[:2]) if len(_части) >= 2 else " ".join(_части))
+        _кон = _sq.connect(f"{путь.as_uri()}?mode=ro", uri=True, timeout=10)
+        try:
+            _колонки = {r[1] for r in _кон.execute("PRAGMA table_info(people)")}
+            _условие = ("confirmed_human=1 AND is_external=0" if "confirmed_human" in _колонки
+                        else "is_external=0")
+            for (_фио,) in _кон.execute(f"SELECT full_name FROM people WHERE {_условие}").fetchall():
+                _части = str(_фио or "").lower().replace("ё", "е").split()
+                _ключ = " ".join(_части[:2]) if len(_части) >= 2 else " ".join(_части)
+                if _ключ and _ключ not in _есть:
+                    итог.append(_фио)
+                    _есть.add(_ключ)
+        finally:
+            _кон.close()
+        return итог
+    except Exception:  # noqa: BLE001 — общая «Команда» — удобство, сбой не роняет сборку
+        return list(локальные)
+
+
 class MeetingPipeline:
     _locks: dict[tuple[int, int], threading.Lock] = {}
     _locks_guard = threading.Lock()
@@ -2313,7 +2351,11 @@ class MeetingPipeline:
                     else:
                         отброшены_как_компания = []
                     from . import identity
-                    люди_команды = [p.full_name for p in list(team.people) + list(team.unconfirmed) if p.full_name]
+                    # P1-5 шаг 2, потребитель №2 (10.12.2026, зеркало Планёрки): люди общей
+                    # «Команды» (TEAM_SHARED) — тоже в приведение имён; модуль privedenie_imen —
+                    # байт-близнец, расширяется только вход.
+                    люди_команды = люди_с_общей_командой(
+                        [p.full_name for p in list(team.people) + list(team.unconfirmed) if p.full_name])
                     участники_кодом, отброшены = identity.имена_в_строю(
                         self._participants_by_code(participants, leader), люди_команды)
                     if not участники_кодом:
