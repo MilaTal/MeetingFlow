@@ -82,4 +82,9 @@ def разбор(store, предел: int = ПРЕДЕЛ) -> int:
         razbor_digest.по_расписанию(store)
     except Exception:  # noqa: BLE001 — дайджест не должен ронять применение порога
         pass
+    try:
+        from . import razbor_archive  # 15.12.2026, зеркало Планёрки: граница очереди + обнуление архива
+        razbor_archive.сократить(store)
+    except Exception:  # noqa: BLE001 — архив не должен ронять порог и дайджест
+        pass
     return перенесено

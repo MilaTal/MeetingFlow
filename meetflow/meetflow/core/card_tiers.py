@@ -27,6 +27,7 @@ from datetime import datetime
 TIER_AUTO = 0
 TIER_DIGEST = 1
 TIER_CARD = 2
+TIER_ARCHIVE = 3  # архив «Разбора» (15.12.2026, зеркало Планёрки): сверх границы очереди
 
 БЮДЖЕТ_ПО_УМОЛЧАНИЮ = 5
 БЮДЖЕТ_МИН = 2
