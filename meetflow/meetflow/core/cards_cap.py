@@ -87,4 +87,9 @@ def разбор(store, предел: int = ПРЕДЕЛ) -> int:
         razbor_archive.сократить(store)
     except Exception:  # noqa: BLE001 — архив не должен ронять порог и дайджест
         pass
+    try:
+        from . import unknown_token_batch  # 16.12.2026, зеркало Планёрки: граница накопления unknown-токенов
+        unknown_token_batch.проверить(store)
+    except Exception:  # noqa: BLE001 — напоминание не должно ронять порог и дайджест
+        pass
     return перенесено

@@ -49,6 +49,7 @@ def _разбор(слово: str):
         return None
 
 
+@functools.lru_cache(maxsize=20000)
 def _часть_речи(слово: str) -> str:
     разбор = _разбор(слово)
     return (разбор.tag.POS or "") if разбор is not None else ""
@@ -191,6 +192,7 @@ def _чистая_реплика(строка: str) -> str:
     return _РОЛЬ.sub("", s).strip()
 
 
+@functools.lru_cache(maxsize=20000)
 def _слово_глагол(слово: str) -> str | None:
     """Инфинитив глагола действия или None. Слово уже в нижнем регистре, без пунктуации.
 
