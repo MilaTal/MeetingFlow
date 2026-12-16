@@ -2091,11 +2091,15 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
         _tech_cleanup()
         out = []
         # задачи под вопросом — отдельной строкой и первой: фокус на операторе (решение владельца 15.10.26)
-        n = store.q("SELECT COUNT(*) AS n FROM cards WHERE status='open' AND kind='task_doubt'")[0]["n"]
+        # Архив «Разбора» (tier=3, зеркало Планёрки 3735bc12) в счётчики не входит.
+        from ..core import card_tiers as _ct
+        n = store.q("SELECT COUNT(*) AS n FROM cards WHERE status='open' AND kind='task_doubt' AND COALESCE(tier,0)!=?",
+                    (_ct.TIER_ARCHIVE,))[0]["n"]
         out.append({"key": "doubt", "title": "Задачи под вопросом", "count": n, "link": "#cards",
                     "need": "Подтвердить, снять как «не задача» или отметить дублем.",
                     "if_not": "Задача уже в реестре и в протоколе; без ответа она так и останется под вопросом."})
-        n = store.q("SELECT COUNT(*) AS n FROM cards WHERE status='open' AND kind NOT IN ('technical','event')")[0]["n"]
+        n = store.q("SELECT COUNT(*) AS n FROM cards WHERE status='open' AND kind NOT IN ('technical','event') "
+                    "AND COALESCE(tier,0)!=?", (_ct.TIER_ARCHIVE,))[0]["n"]
         out.append({"key": "cards", "title": "Карточки «Конфликтов»", "count": n, "link": "#cards",
                     "need": "Решить: кто исполнитель, задача ли это, закрыта ли задача.",
                     "if_not": "Задачи остаются без исполнителя или не заводятся; нерешённые снимаются по сроку."})
@@ -2126,12 +2130,15 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
 
     @app.get("/api/monitoring/live")
     def mon_live(pid: int | None = None, u: dict = Depends(super_admin)):
+        from ..core import card_tiers as _ct
         aw = _awaiting()
         rec = store.q("SELECT s.name, s.created_at, m.date FROM sources s JOIN meetings m ON m.id = s.meeting_id "
                       "WHERE s.removed_reason LIKE 'запись распознана%' ORDER BY s.id DESC LIMIT 5")
         day = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
-        q = {"tasks_doubt_open": store.q("SELECT COUNT(*) AS n FROM cards WHERE status='open' AND kind='task_doubt'")[0]["n"],
-             "cards_open": store.q("SELECT COUNT(*) AS n FROM cards WHERE status='open' AND kind NOT IN ('technical','event')")[0]["n"],
+        q = {"tasks_doubt_open": store.q("SELECT COUNT(*) AS n FROM cards WHERE status='open' AND kind='task_doubt' "
+                                         "AND COALESCE(tier,0)!=?", (_ct.TIER_ARCHIVE,))[0]["n"],
+             "cards_open": store.q("SELECT COUNT(*) AS n FROM cards WHERE status='open' AND kind NOT IN ('technical','event') "
+                                   "AND COALESCE(tier,0)!=?", (_ct.TIER_ARCHIVE,))[0]["n"],
              "cards_resolved_day": store.q("SELECT COUNT(*) AS n FROM cards WHERE kind NOT IN ('technical','event') AND resolved_at >= ?",
                                            (day,))[0]["n"],
              "tech_open": store.q("SELECT COUNT(*) AS n FROM cards WHERE status='open' AND kind IN ('technical','event')")[0]["n"]}

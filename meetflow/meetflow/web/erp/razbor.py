@@ -190,7 +190,10 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
 
     def open_cards(request: Request) -> list[dict]:
         extra, args = ctx.scope_sql(request)
-        rows = store.q("SELECT * FROM cards WHERE status='open'" + extra + " ORDER BY id", args)
+        from ...core import card_tiers
+        # Архив «Разбора» (tier=3, 15.12.2026, зеркало Планёрки 3735bc12): в очередь и счётчик не входит.
+        rows = store.q("SELECT * FROM cards WHERE status='open' AND COALESCE(tier,0)!=?" + extra + " ORDER BY id",
+                       (card_tiers.TIER_ARCHIVE,) + args)
         # техническая карточка-событие старого вида (`technical`) в очередь не идёт; сбой — идёт
         return [c for c in rows if c["kind"] not in EXCLUDED
                 and not (c["kind"] == "technical" and это_событие(c["title"]))]

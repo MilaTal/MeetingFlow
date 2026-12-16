@@ -32,8 +32,11 @@ class ProjectIn(BaseModel):
 
 def open_conflicts(ctx: Ctx, request: Request) -> int:
     extra, args = ctx.scope_sql(request)
-    return len(ctx.store.q("SELECT id FROM cards WHERE status='open' AND kind NOT IN (?,?,?)" + extra,
-                           NOT_CONFLICTS + args))
+    from ...core import card_tiers
+    # Архив «Разбора» (tier=3, 15.12.2026, зеркало Планёрки 3735bc12) в бейдж «Конфликтов» не входит.
+    return len(ctx.store.q("SELECT id FROM cards WHERE status='open' AND kind NOT IN (?,?,?) "
+                           "AND COALESCE(tier,0)!=?" + extra,
+                           NOT_CONFLICTS + (card_tiers.TIER_ARCHIVE,) + args))
 
 
 def under_question(ctx: Ctx, request: Request) -> int:

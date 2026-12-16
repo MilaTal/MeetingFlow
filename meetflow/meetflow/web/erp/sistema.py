@@ -420,7 +420,10 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
               "current_file": ws.get("current_file") or "", "step_seconds": ws.get("step_seconds"),
               "stalled": bool(ws.get("stalled")), "substep": ws.get("substep") or {},
               "poll_every_note": "" if pid else "выберите проект вверху левой панели — у каждого проекта своя папка"}
-        cards_open = store.q("SELECT kind, COUNT(*) AS n FROM cards WHERE status='open' AND kind NOT IN ('technical','event') GROUP BY kind")
+        from ...core import card_tiers as _ct
+        # Архив «Разбора» (tier=3, зеркало Планёрки 3735bc12) в счётчики «Мониторинга» не входит.
+        cards_open = store.q("SELECT kind, COUNT(*) AS n FROM cards WHERE status='open' AND kind NOT IN ('technical','event') "
+                             "AND COALESCE(tier,0)!=? GROUP BY kind", (_ct.TIER_ARCHIVE,))
         n_open = sum(x["n"] for x in cards_open)
         from ...core import asr_journal
         try:
