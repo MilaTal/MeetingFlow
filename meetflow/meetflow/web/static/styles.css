@@ -502,6 +502,17 @@ input[type=text]:focus, input[type=password]:focus, input[type=date]:focus, inpu
   outline: none; background: var(--surface); border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
+/* Поиск (type=search): тот же вид и цвета темы, что у остальных полей. Правило через :where() — нулевой вес:
+   .qbar input и .pl-search (свой компактный вид) перекрывают его. До 18.12.2026 браузер рисовал input[type=search]
+   своими цветами: в тёмной теме белый текст и курсор на белой плашке .qbar были не видны (владелица 18.12.2026). */
+:where(input[type=search]) {
+  font-family: inherit; font-size: 14.5px;
+  padding: 8px 10px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+}
+:where(input[type=search]):hover { border-color: #b8b8c2; }
+:where(input[type=search]):focus { outline: none; background: var(--surface); border-color: var(--accent-text);
+  box-shadow: 0 0 0 3px var(--accent-soft); }
 
 /* Поле поиска с видимой кнопкой отправки внутри — тот же ввод по Enter,
    но с явной подсказкой, куда нажать (решение пользователя 15.09.26). */
@@ -1855,11 +1866,14 @@ mark.zapis-mark { background: var(--accent-soft); color: inherit; box-shadow: in
 .task-context .doc-cell-sub { display: block; margin-top: 2px; }
 .task-context-quote { display: block; margin-top: 2px; color: var(--text-muted); }
 
-/* 03.12.2026 (зеркало ПЛ): поиск в «Команде» — строка, счётчик, пустой результат. */
+/* 03.12.2026 (зеркало ПЛ): поиск в «Команде» — строка, счётчик, пустой результат.
+   18.12.2026 (владелица: «курсор в строке поиска не виден, проверить контраст во всех макетах дизайна»):
+   плашка — цвет темы (var(--surface)), а не жёсткий #fff: в тёмной теме текст и курсор белые на белом давали 1:1. */
 .qbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 10px; margin: 0 0 10px;
-  border: 1px solid var(--accent-border); border-radius: var(--radius-sm); background: #fff; }
-.qbar:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(104, 99, 191, .12); }
-.qbar input { flex: 1; min-width: 180px; border: none; outline: none; padding: 5px; font-size: 14px; background: transparent; }
+  border: 1px solid var(--field-border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); }
+.qbar:focus-within { border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft); }
+.qbar input { flex: 1; min-width: 180px; border: none; outline: none; padding: 5px; font-size: 14px; background: transparent;
+  color: var(--text); caret-color: var(--text); }
 .reg-foot { padding: 10px 14px; font-size: 13px; color: var(--text-muted); }
 #users-list tbody tr[hidden] { display: none; }
 #team-nothing { margin: 8px 0 0; }

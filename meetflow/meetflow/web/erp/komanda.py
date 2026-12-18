@@ -156,9 +156,27 @@ def _norm_name(s: str | None) -> str:
     return " ".join((s or "").replace("ё", "е").replace("Ё", "Е").lower().split())
 
 
+def _слова_фио(фио: str | None) -> list[str]:
+    return _norm_name(фио).split()
+
+
+def _ключ_фио(фио: str | None) -> str:
+    """Ключ человека «фамилия + имя» без учёта порядка слов: «Иванов Пётр» и «Пётр Иванов» — один человек."""
+    ч = _слова_фио(фио)
+    return " ".join(sorted(ч[:2])) if len(ч) >= 2 else " ".join(ч)
+
+
+def _отчество(фио: str | None) -> str:
+    ч = _слова_фио(фио)
+    return ч[2] if len(ч) >= 3 else ""
+
+
 def komanda_v_lyudi(store) -> int:
     """Подтверждённые люди «Команды» — в людей каждого проекта (конвейер ищет исполнителей там). Идемпотентно: человек с
-    тем же ФИО («е» = «ё», регистр, пробелы) второй раз не заводится; должность, отдел и организация обновляются."""
+    тем же ФИО («е» = «ё», регистр, пробелы) второй раз не заводится; должность, отдел и организация обновляются.
+    Если в проекте человек записан без отчества, а в «Команде» с отчеством — отчество дописывается в существующую
+    запись, а не заводится вторая (то же правило, что shared→people в team_sync.sync_people; 18.12.2026 — без него
+    после правки отчеств в «Команде» 11.11 появились 42 двойника). Тёзки с разными отчествами — разные люди."""
     team = [u for u in store.q("SELECT * FROM accounts WHERE COALESCE(active,1)=1") if u.get("confirmed", 1)]
     good = []
     for u in team:
@@ -172,43 +190,104 @@ def komanda_v_lyudi(store) -> int:
             good.append(u)
     added = 0
     for p in store.q("SELECT id FROM projects WHERE COALESCE(archived,0)=0"):
-        have = {_norm_name(r["full_name"]): r for r in
-                store.q("SELECT id, full_name, role, department, organization FROM people WHERE project_id=?", (p["id"],))}
+        rows = store.q("SELECT id, full_name, role, department, organization FROM people WHERE project_id=?", (p["id"],))
+        have = {_norm_name(r["full_name"]): r for r in rows}
+        по_ключу: dict[str, list[dict]] = {}
+        for r in rows:
+            if len(_слова_фио(r["full_name"])) >= 2:
+                по_ключу.setdefault(_ключ_фио(r["full_name"]), []).append(r)
         for u in good:
-            key = _norm_name(u["full_name"])
+            fio = " ".join(u["full_name"].split())
+            key = _norm_name(fio)
+            ч = _слова_фио(fio)
             row = have.get(key)
+            if row is None and len(ч) >= 3:
+                варианты = по_ключу.get(_ключ_фио(fio), [])
+                тот_же = [r for r in варианты if _отчество(r["full_name"]) == ч[2]]
+                if тот_же:
+                    row = тот_же[0]
+                else:
+                    короткие = [r for r in варианты if len(_слова_фио(r["full_name"])) == 2]
+                    if короткие:
+                        row = короткие[0]
+                        store.update("people", row["id"], full_name=fio)
+                        row["full_name"] = fio
+                        have[key] = row
+            elif row is None and len(ч) == 2:
+                # пришло «фамилия + имя»: в проекте уже есть полное ФИО с отчеством — это он, короткую не заводим
+                if any(_отчество(r["full_name"]) for r in по_ключу.get(_ключ_фио(fio), [])):
+                    continue
             if row is None:
-                store.insert("people", project_id=p["id"], full_name=" ".join(u["full_name"].split()),
-                             role=u.get("project_role") or u.get("position") or "", department=u.get("department") or "",
-                             external=int(bool(u.get("external"))), confirmed=1, organization=u.get("organization") or "",
-                             aliases="[]", known_marks="[]")
-                have[key] = {"full_name": u["full_name"]}
+                new_id = store.insert("people", project_id=p["id"], full_name=fio,
+                                      role=u.get("project_role") or u.get("position") or "",
+                                      department=u.get("department") or "",
+                                      external=int(bool(u.get("external"))), confirmed=1,
+                                      organization=u.get("organization") or "", aliases="[]", known_marks="[]")
+                row = {"id": new_id, "full_name": fio, "role": "", "department": "", "organization": ""}
+                have[key] = row
+                if len(ч) >= 2:
+                    по_ключу.setdefault(_ключ_фио(fio), []).append(row)
                 added += 1
-            else:
-                vals = {"department": u.get("department") or row.get("department") or "",
-                        "organization": u.get("organization") or row.get("organization") or ""}
-                if u.get("project_role") or u.get("position"):
-                    vals["role"] = u.get("project_role") or u.get("position")
-                if any(vals[k] != (row.get(k) or "") for k in vals):
-                    store.update("people", row["id"], **vals)
+                continue
+            vals = {"department": u.get("department") or row.get("department") or "",
+                    "organization": u.get("organization") or row.get("organization") or ""}
+            if u.get("project_role") or u.get("position"):
+                vals["role"] = u.get("project_role") or u.get("position")
+            if any(vals[k] != (row.get(k) or "") for k in vals):
+                store.update("people", row["id"], **vals)
     return added
 
 
 def lyudi_v_komandu(store) -> int:
     """Люди проектов, которых нет в «Команде» (завела прежняя «Команда» MeetFlow или общая «Команда»), — записями «Команды»
-    без логина. Подтверждение переносится как есть: неподтверждённый остаётся неподтверждённым."""
-    have = {_norm_name(r["full_name"]) for r in store.q("SELECT full_name FROM accounts")}
+    без логина. Подтверждение переносится как есть: неподтверждённый остаётся неподтверждённым.
+    18.12.2026: если в «Команде» человек записан без отчества, а в проекте с отчеством — отчество дописывается в
+    существующую запись, а не заводится двойник (то же правило, что в komanda_v_lyudi и team_sync.sync_people).
+    Тёзки с разными отчествами — разные люди: заводится отдельная запись."""
+    accounts = store.q("SELECT id, full_name, project_role, position, department, organization FROM accounts ORDER BY id")
+    have = {_norm_name(r["full_name"]): r for r in accounts}
+    по_ключу: dict[str, list[dict]] = {}
+    for r in accounts:
+        if len(_слова_фио(r["full_name"])) >= 2:
+            по_ключу.setdefault(_ключ_фио(r["full_name"]), []).append(r)
     added = 0
     for r in store.q("SELECT * FROM people ORDER BY id"):
-        key = _norm_name(r.get("full_name"))
+        fio = " ".join((r["full_name"] or "").split())
+        key = _norm_name(fio)
         if not key or key in have:
             continue
-        store.insert("accounts", login=None, full_name=" ".join((r["full_name"] or "").split()), role="member",
+        ч = _слова_фио(fio)
+        варианты = по_ключу.get(_ключ_фио(fio), []) if len(ч) >= 2 else []
+        if len(ч) >= 3:
+            if any(_отчество(u["full_name"]) == ч[2] for u in варианты):
+                continue
+            короткие = [u for u in варианты if len(_слова_фио(u["full_name"])) == 2]
+            if короткие:
+                u = короткие[0]
+                vals = {"full_name": fio}
+                if not (u.get("project_role") or "").strip() and (r.get("role") or "").strip():
+                    vals["project_role"] = r["role"]
+                if not (u.get("department") or "").strip() and (r.get("department") or "").strip():
+                    vals["department"] = r["department"]
+                if not (u.get("organization") or "").strip() and (r.get("organization") or "").strip():
+                    vals["organization"] = r["organization"]
+                store.update("accounts", u["id"], **vals)
+                u.update(vals)
+                have[key] = u
+                continue
+        else:
+            # «фамилия + имя»: полное ФИО с отчеством уже есть в «Команде» — это он, короткую запись не заводим
+            if варианты:
+                continue
+        store.insert("accounts", login=None, full_name=fio, role="member",
                      password_hash="", active=1, failed_attempts=0, created_at=now(), position="",
                      project_role=r.get("role") or "", department=r.get("department") or "",
                      external=int(bool(r.get("external"))), organization=r.get("organization") or "",
                      confirmed=int(bool(r.get("confirmed", 1))), confirmed_source="импорт")
-        have.add(key)
+        новый = {"id": 0, "full_name": fio, "project_role": "", "department": "", "organization": ""}
+        have[key] = новый
+        if len(ч) >= 2:
+            по_ключу.setdefault(_ключ_фио(fio), []).append(новый)
         added += 1
     return added
 
