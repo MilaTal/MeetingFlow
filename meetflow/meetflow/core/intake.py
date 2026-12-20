@@ -268,7 +268,11 @@ class IntakeService:
                 self._pending.pop(rid, None)
             elif row["status"] in ("done", "failed"):
                 self._pending.pop(rid, None)
-                self._after_build(pid, mid, name, moved, json.loads(row["result"] or "{}"))
+                try:
+                    итог = json.loads(row["result"] or "{}")
+                except ValueError:   # обрезанный итог старой записи (17.12.2026, карточка 1490) — проход не валим
+                    итог = {}
+                self._after_build(pid, mid, name, moved, итог)
 
     def _scan(self, project_id: int, path: str, today=None) -> dict[str, Any]:
         self._check_pending(project_id)

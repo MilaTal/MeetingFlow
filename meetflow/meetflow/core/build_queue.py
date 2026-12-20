@@ -21,6 +21,40 @@ from typing import Any
 from .store import now
 
 IDLE_EXIT_SEC = 2.0
+ПРЕДЕЛ_ИТОГА = 20000
+
+
+def итог_в_json(result: dict) -> str:
+    """Итог сборки строкой — всегда читаемый JSON (17.12.2026, карточка 1490).
+
+    Прежде длинный итог (findings с цитатами, text_removed…) резался `[:20000]` посреди строки: json.loads
+    в `_check_pending`/`wait` падал «Unterminated string» и проход папки-приёмника срывался. Теперь при
+    превышении длинные значения заменяются короткой пометкой, а не режется сам JSON."""
+    текст = json.dumps(result, ensure_ascii=False, default=str)
+    if len(текст) <= ПРЕДЕЛ_ИТОГА:
+        return текст
+    кратко: dict[str, Any] = {"_сокращено": True, "_полный_размер": len(текст)}
+    for ключ, значение in result.items():
+        if ключ in ("status", "retryable", "internal_error", "run_id"):
+            кратко[ключ] = значение
+            continue
+        if ключ == "detail":
+            кратко[ключ] = str(значение)[:2000]
+            continue
+        своё = json.dumps(значение, ensure_ascii=False, default=str)
+        if len(своё) <= 400:
+            кратко[ключ] = значение
+        elif isinstance(значение, list):
+            кратко[ключ] = f"список {len(значение)} шт. ({len(своё)} знаков) — сокращено"
+        elif isinstance(значение, dict):
+            кратко[ключ] = f"словарь {len(значение)} полей ({len(своё)} знаков) — сокращено"
+        else:
+            кратко[ключ] = f"{str(значение)[:400]}… ({len(своё)} знаков) — сокращено"
+    итог = json.dumps(кратко, ensure_ascii=False, default=str)
+    if len(итог) > ПРЕДЕЛ_ИТОГА:          # страховка: только необходимые поля, всё остальное — пометкой
+        итог = json.dumps({"status": result.get("status"), "detail": str(result.get("detail") or "")[:500],
+                           "_сокращено": True, "_полный_размер": len(текст)}, ensure_ascii=False, default=str)
+    return итог
 
 
 def _alive(pid: int) -> bool:
@@ -114,7 +148,7 @@ class BuildQueue:
                       "detail": "К сожалению, что-то пошло не так. Попробуйте ещё раз позже."}
             status = "failed"
         self.s.update("build_queue", row["id"], status=status, finished_at=now(),
-                      result=json.dumps(result, ensure_ascii=False, default=str)[:20000])
+                      result=итог_в_json(result))
         # Пункт 2 правил 25.10.2026: проходящий сбой (модель недоступна, сеть, таймаут) — повтор через 10 минут,
         # затем через час, не больше двух. Непроходящий — без слепого повтора, карточка с «Пересобрать».
         attempts = int(row.get("attempts") or 0)
@@ -162,7 +196,11 @@ class BuildQueue:
         while time.monotonic() < end:
             row = self.s.get("build_queue", rid)
             if row and row["status"] in ("done", "failed"):
-                return json.loads(row["result"] or "{}")
+                try:
+                    return json.loads(row["result"] or "{}")
+                except ValueError:     # старые записи с обрезанным итогом (до 17.12.2026)
+                    return {"status": row["status"],
+                            "detail": "итог сборки не читается — запись обрезана при сохранении"}
             ev.wait(0.2)
         return {"status": "queued", "detail": "сборка ещё в очереди"}
 

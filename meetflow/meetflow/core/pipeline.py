@@ -1408,7 +1408,22 @@ class MeetingPipeline:
         try:
             hod.ход.подшаг("контрольная расшифровка Whisper")
             route = _mr._route(имя_точки, ep)
-            текст, meta = _mr.asr_callable(route)(Path(path), language="ru")
+            # 17.12.2026 (m89, карточка 1465): у точки с нарезкой (`chunk_seconds`) общий вызов режет только wav,
+            # а запись ogg/m4a уходила в whisper целиком (33,7 МБ) → HTTP 400. Конвертируем во временный wav
+            # (16 кГц моно, как `extract_audio` Планёрки) — тогда нарезка и времена работают, как у Планёрки.
+            try:
+                кусочная = int(str(route.opt("chunk_seconds") or "").strip() or 0) > 0
+            except ValueError:
+                кусочная = False
+            if кусочная:
+                from ..connectors import asr_service
+                try:
+                    with asr_service.временный_wav(Path(path)) as wav_путь:
+                        текст, meta = _mr.asr_callable(route)(Path(wav_путь), language="ru")
+                except asr_service.НеWav:
+                    текст, meta = _mr.asr_callable(route)(Path(path), language="ru")
+            else:
+                текст, meta = _mr.asr_callable(route)(Path(path), language="ru")
         except Exception as exc:  # noqa: BLE001 — контроль не должен ронять основную сборку
             self.journal.write(purpose="control_transcript", meeting_id=meeting_id, ok=False,
                                reason=f"{type(exc).__name__}: {str(exc)[:500]}")
