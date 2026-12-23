@@ -29,7 +29,7 @@
   ],
   "intake": {
     "duration_min": 3,
-    "duration_max": 90
+    "duration_max": 240
   },
   "design": {
     "palette": "polaris",
