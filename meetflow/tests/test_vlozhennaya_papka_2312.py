@@ -58,3 +58,18 @@ def test_skip_папка_выше_своей_не_глушит_приёмник(
     другие10 = папки_других(s, p10, своя_папка=sub)
     assert root not in другие10
     s.close()
+
+
+def test_файл_в_своей_папке_сильнее_имени_другого_проекта(tmp_path):
+    """«Планирование производства…» в папке «Переговорка — каб.205» — проект папки, а не «Производство» (23.12.2026)."""
+    from meetflow.core.proekt_zapisi import проект_файла
+    s = Store(str(tmp_path / "papki2.db"))
+    sub = tmp_path / "Переговорка — каб.205"
+    sub.mkdir()
+    p10 = s.insert("projects", name="Переговорка — каб.205", theme="it_product", archived=0)
+    s.insert("projects", name="Производство", theme="it_product", archived=0)
+    f = sub / "Планирование производства и завершение проектов.mp3"
+    f.write_bytes(b"x")
+    r = проект_файла(s, p10, sub, f)
+    assert r["project_id"] == p10 and r["how"] == "папка проекта"
+    s.close()
