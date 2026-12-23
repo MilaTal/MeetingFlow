@@ -62,12 +62,27 @@ class Accounts:
         self.s = store
         self._ip: dict[str, deque] = defaultdict(deque)
         self._lock = threading.Lock()
+        # 23.12.2026: настройку «вход обязателен» читают на КАЖДОМ запросе (middleware пользователя и гейт).
+        # При долгой сборке store занят транзакцией, и get_setting вешал цикл событий (health не отвечал
+        # минутами). Держим значение в памяти; обновляем, когда замок store свободен, и сразу в set_auth_required.
+        self._auth_required = bool(self.s.get_setting(AUTH_KEY, None, False))
 
     # ------------------------------------------------------------ режим
     def auth_required(self) -> bool:
-        return bool(self.s.get_setting(AUTH_KEY, None, False))
+        lock = getattr(self.s, "_lock", None)
+        if lock is None:
+            return bool(self.s.get_setting(AUTH_KEY, None, False))
+        if lock.acquire(timeout=0.05):
+            try:
+                self._auth_required = bool(self.s.get_setting(AUTH_KEY, None, False))
+            except Exception:  # noqa: BLE001 — сбой чтения не должен ронять запрос: отвечаем последним известным
+                pass
+            finally:
+                lock.release()
+        return self._auth_required
 
     def set_auth_required(self, value: bool, by: str) -> None:
+        self._auth_required = bool(value)
         self.s.set_setting(AUTH_KEY, bool(value), None, by)
 
     # ------------------------------------------------------------ записи

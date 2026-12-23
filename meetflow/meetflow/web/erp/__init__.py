@@ -10,6 +10,7 @@ import re
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from .obshchee import COOKIE, Ctx, _TEK_USER
 
@@ -33,9 +34,17 @@ def mount(app: FastAPI, **parts) -> Ctx:
     @app.middleware("http")
     async def _tek_user(request: Request, call_next):
         """Текущий пользователь запроса (23.12.2026, закрытые проекты): `meeting_or_404` и списки записей не имеют
-        `request` под рукой, а доступ к закрытому проекту зависит от роли. Сбой личности не роняет запрос."""
+        `request` под рукой, а доступ к закрытому проекту зависит от роли. Сбой личности не роняет запрос.
+
+        23.12.2026 (блок теневого контроля): без сессии и X-User-Id личность заведомо None — не читаем базу на
+        каждый /health; с ними — в пуле потоков, чтобы долгая сборка (транзакция store) не вешала цикл событий:
+        health и портал должны отвечать, пока идёт сборка (найдено: 7 минут без ответа на /health)."""
         try:
-            _TEK_USER.set(ctx.user(request))
+            есть_личность = bool((request.headers.get("x-user-id") or "").strip() or request.cookies.get(COOKIE))
+            if есть_личность:
+                _TEK_USER.set(await run_in_threadpool(ctx.user, request))
+            else:
+                _TEK_USER.set(None)
         except Exception:  # noqa: BLE001
             _TEK_USER.set(None)
         return await call_next(request)
