@@ -3506,8 +3506,9 @@ class MeetingPipeline:
         # Итог сборки — к версии протокола (правки ERP/Планёрки 03–06.11, п. 12): у каждой версии свой, чтобы
         # «почему так вышло» воспроизводилось. Пишется в конце: к этому месту итог уже сложился целиком.
         if версия_id is not None:
+            from .build_queue import итог_в_json
             self.s.update("protocol_versions", версия_id,
-                          timings=json.dumps(getattr(rep, "__dict__", {}), ensure_ascii=False, default=str)[:20000])
+                          timings=итог_в_json(getattr(rep, "__dict__", {})))   # всегда валидный JSON ≤ 20000
         return rep
 
     # ---------------------------------------------------------------- помощники
