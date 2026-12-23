@@ -3343,6 +3343,38 @@ class MeetingPipeline:
                             self.s.update("meetings", meeting_id, label=тема)
                 except Exception as exc:  # noqa: BLE001 — название не отменяет собранный протокол
                     self.step_failed(project_id, meeting_id, "Название из протокола", exc)
+                # 23.12.2026 (слово владелицы): две РАЗНЫЕ встречи одного дня с одинаковым названием — различаем
+                # коротким подзаголовком из содержания (один вызов; label сохраняется и при пересборке не пересчитывается).
+                # Нет подзаголовка — при известном времени начала добавим его (start_time из имени/метаданных).
+                try:
+                    from .nazvanie_vstrechi import для_показа
+                    m_now = self.s.get("meetings", meeting_id) or {}
+                    моё = (для_показа(m_now.get("label")) or "").strip()
+                    if моё and (m_now.get("file_name") or "").strip():
+                        другие = self.s.q(
+                            "SELECT id, label FROM meetings WHERE project_id=? AND date=? AND id<>? AND deleted_at IS NULL",
+                            (project_id, m_now.get("date"), meeting_id))
+                        if any((для_показа(r.get("label")) or "").strip() == моё for r in другие):
+                            подзаголовок = ""
+                            try:
+                                s2, u2 = self.pb.подзаголовок_встречи(protocol_md)
+                                о2 = self._call(self.gen, budget, "название", s2, u2, meeting_id)
+                                сырое2 = о2.get("subtitle") if isinstance(о2, dict) else ""
+                                подзаголовок = re.sub(r"\s+", " ", str(сырое2 or "")).strip(' .,:;—-\"«»')
+                                if (len(подзаголовок) > 60 or len(подзаголовок.split()) > 6
+                                        or not re.search(r"[^\W\d_]{3}", подзаголовок)):
+                                    подзаголовок = ""
+                            except Exception:  # noqa: BLE001 — подзаголовок не отменяет протокол
+                                подзаголовок = ""
+                            новая = ""
+                            if подзаголовок:
+                                новая = f"{моё} — {подзаголовок}"
+                            elif m_now.get("start_time"):
+                                новая = f"{моё} · {m_now.get('start_time')}"
+                            if новая and новая != (m_now.get("label") or ""):
+                                self.s.update("meetings", meeting_id, label=новая)
+                except Exception as exc:  # noqa: BLE001 — различение не отменяет собранный протокол
+                    self.step_failed(project_id, meeting_id, "Подзаголовок встречи", exc)
                 # Договорённости и решения из реестра могут не попасть в текст молча (рекомендация Планёрки 09.11.2026):
                 # считаем N в реестре и M в документе; N>0 при M=0 — карточка, а не тишина
                 try:

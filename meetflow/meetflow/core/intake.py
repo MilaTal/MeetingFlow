@@ -33,7 +33,7 @@ from . import peregovorka
 from .golosa_ochered import СОСТОЯНИЕ_ЖДЁТ
 from .nazvanie_vstrechi import тема_из_приёмника
 from ..connectors.watch_folder import (DONE_DIR, MARKER, SKIP_WORDS, STOPPED_DIR, FolderIntake, IntakeItem,
-                                       check_folder_path, is_marker, single_date, дата_по_времени)
+                                       check_folder_path, is_marker, дата_файла)
 from .store import now
 
 HINT_FILE = "ЧТО СЮДА КЛАСТЬ.md"
@@ -43,6 +43,24 @@ HINT_TEXT = ("# Папка-приёмник встреч\n\nСюда кладу�
 DEFAULT_INTERVAL = 900
 MIN_INTERVAL = 30
 BIG_FIRST_PASS = int(os.environ.get("MEETFLOW_WATCH_BIG_FIRST_PASS", "25"))
+
+
+def _интервал_части(начало_с: float, конец_с: float, старт: str = "") -> str:
+    """Диапазон времени части записи для метки (23.12.2026, слово владелицы «часть 1, 2…»): время суток
+    «15:24–16:40», если известен старт записи (start_time из имени/метаданных), иначе смещение от начала записи
+    «15-30–29-30» — в одном стиле с прежними метками."""
+    if старт:
+        try:
+            ч, м = (int(x) for x in старт.split(":")[:2])
+            б = (ч * 60 + м) * 60
+            def ф(с: float) -> str:
+                всего = (б + int(round(с))) % (24 * 3600)
+                return f"{всего // 3600:02d}:{всего % 3600 // 60:02d}"
+            return f"{ф(начало_с)}–{ф(конец_с)}"
+        except (ValueError, TypeError):
+            pass
+    return (f"{peregovorka.ччммсс(начало_с).replace(':', '-')}–"
+            f"{peregovorka.ччммсс(конец_с).replace(':', '-')}")
 # Проход, который идёт, — не «завис» (27.10.2026, как сторож обхода ERP): у прохода пульс на каждом шаге и признак
 # «идёт, шаг, файл». Зависшим считается проход без пульса дольше трёх интервалов И дольше этого порога. Отличие от
 # ERP (там 600 с): в MeetFlow распознавание записи и автосборка протокола идут внутри прохода, шаг длится десятки минут.
@@ -145,9 +163,10 @@ def preview_folder(p: Path) -> dict[str, Any]:
                 or f.suffix.lower() == ".md" or any(w in f.name.lower() for w in SKIP_WORDS)):
             continue
         files.append(f.name)
-        # та же логика даты, что и у прохода: имя → папка дня → время файла (16.11.2026), иначе экран обещал бы
-        # «файлов без даты», которые проход на самом деле заберёт
-        (take if (single_date(f.name) or single_date(f.parent.name) or дата_по_времени(f)) else no_date).append(f.name)
+        # та же логика даты, что и у прохода (одна функция дата_файла, правило 23.12.2026): имя → папка →
+        # метаданные файла → время файла; иначе экран обещал бы «файлов без даты», которые проход на самом деле заберёт
+        d, _ = дата_файла(f, None, True)
+        (take if d else no_date).append(f.name)
     return {"files": len(files), "first_pass": len(take), "examples": take[:5], "no_date": no_date[:5],
             "big": len(take) > BIG_FIRST_PASS, "big_limit": BIG_FIRST_PASS}
 
@@ -448,9 +467,11 @@ class IntakeService:
                 таже = self._та_же_встреча(все, item.path.name, метка, строгое=is_media)
                 mid = таже["id"] if таже else self.s.insert(
                     "meetings", project_id=общие, date=дата, label=метка,
-                    file_name=item.path.name, project_how="проект определится по содержанию записи")
+                    file_name=item.path.name, project_how="проект определится по содержанию записи",
+                    date_source=item.источник_даты, start_time=item.время_начала)
             else:
-                mid = self._meeting_for(цель, item.meeting_date.isoformat(), item.path.name, строгое=is_media)
+                mid = self._meeting_for(цель, item.meeting_date.isoformat(), item.path.name, строгое=is_media,
+                                        источник_даты=item.источник_даты, время_начала=item.время_начала)
                 self.s.update("meetings", mid, project_how=чей["how"])
             проект_приёма = цель or общие
             self._beat(project_id, "распознавание записи" if is_media else "приём файла", item.path.name)
@@ -559,7 +580,8 @@ class IntakeService:
         except OSError:
             pass
 
-    def _встреча_переговорки(self, project_id: int, дата: str, метка: str, файл: str, how: str) -> int:
+    def _встреча_переговорки(self, project_id: int, дата: str, метка: str, файл: str, how: str,
+                             источник_даты: str = "", время_начала: str = "") -> int:
         """Встреча части записи переговорки; та же — только тот же файл (23.12.2026).
 
         Блок теневого контроля 10:07–10:10: у файлов с бессмысленным именем («15K4-Qlg.mp3», «32wiJ-PG.mp3»)
@@ -571,7 +593,7 @@ class IntakeService:
         if была:
             return int(была[0]["id"])
         return int(self.s.insert("meetings", project_id=project_id, date=дата, label=метка, file_name=файл,
-                                 project_how=how))
+                                 project_how=how, date_source=источник_даты, start_time=время_начала))
 
     def _дубль_чужого_файла(self, project_id: int, дата: str, файл: str, отпечаток: str) -> int | None:
         """id уже обработанной встречи, если отпечаток принадлежит ДРУГОМУ файлу; None — не дубль / повторный проход.
@@ -648,8 +670,15 @@ class IntakeService:
                 continue
             # 01.12.2026: одиночная часть без темы остаётся с пустой меткой — сборка назовёт её по содержанию
             # (метка «Переговорка» была бы «осмысленной» и блокировала бы переименование).
-            метка = тема if len(части) == 1 else f"{основа} · {peregovorka.ччммсс(часть['начало_с'])}–{peregovorka.ччммсс(часть['конец_с'])}"
-            mid = self._встреча_переговорки(project_id, дата, метка, item.path.name, чей.get("how") or "")
+            # 23.12.2026 (слово владелицы): части одной записи — «часть N из M · диапазон», иначе части выглядели
+            # одноимёнными; диапазон — время суток, если старт записи известен (start_time), иначе смещение.
+            if len(части) == 1:
+                метка = тема
+            else:
+                метка = (f"{основа} — часть {i} из {len(части)} · "
+                         f"{_интервал_части(часть['начало_с'], часть['конец_с'], item.время_начала)}")
+            mid = self._встреча_переговорки(project_id, дата, метка, item.path.name, чей.get("how") or "",
+                                            источник_даты=item.источник_даты, время_начала=item.время_начала)
             встречи.append((mid, метка, часть))
         if not встречи:
             return {"status": "ok", "short": True,
@@ -781,7 +810,17 @@ class IntakeService:
         куски = peregovorka.разрезать_текст(текст, итог["авто"])
         if len(куски) < 2:
             return []
-        дата = (self.s.get("meetings", mid) or {}).get("date") or ""
+        _встреча1 = self.s.get("meetings", mid) or {}
+        дата = _встреча1.get("date") or ""
+        источник1 = _встреча1.get("date_source") or ""   # части записи наследуют источник даты первой части
+        время1 = _встреча1.get("start_time") or ""
+        # 23.12.2026 (слово владелицы): части одной записи помечаем «часть N из M · диапазон» — включая первую;
+        # иначе первая часть без суффикса выглядела одноимённой копией второй.
+        основа_частей = тема or "Переговорка"
+        n_частей = len(куски)
+        self.s.update("meetings", mid, label=(
+            f"{основа_частей} — часть 1 из {n_частей} · "
+            f"{_интервал_части(куски[0]['начало_с'], куски[0]['конец_с'], время1)}"))
         # 23.12.2026 (блок теневого контроля): после деления записи на встречи в meta первой части — длина ЧАСТИ,
         # а не всей записи; иначе сборка первой встречи видит «метка 12:50 из 36 мин» и ложно ставит карточку
         # «Неполная расшифровка» (встреча 91: 13 из 36 мин, хотя остальное ушло во встречу 92).
@@ -795,9 +834,10 @@ class IntakeService:
         self.s.update("sources", sid, text=куски[0]["текст"], meta=json.dumps(_мета1, ensure_ascii=False))  # первая встреча — в исходной записи
         новые: list[int] = []
         for i, кусок in enumerate(куски[1:], start=2):
-            метка = (f"{тема} · {peregovorka.ччммсс(кусок['начало_с']).replace(':', '-')}"
-                     f"–{peregovorka.ччммсс(кусок['конец_с']).replace(':', '-')}")
-            mid2 = self._встреча_переговорки(project_id, дата, метка, файл, "разделено по смыслу")
+            метка = (f"{основа_частей} — часть {i} из {n_частей} · "
+                     f"{_интервал_части(кусок['начало_с'], кусок['конец_с'], время1)}")
+            mid2 = self._встреча_переговорки(project_id, дата, метка, файл, "разделено по смыслу",
+                                             источник_даты=источник1, время_начала=время1)
             имя = f"{тема} — часть {i} ({peregovorka.ччммсс(кусок['начало_с'])}-{peregovorka.ччммсс(кусок['конец_с'])}).txt"
             try:
                 self.pipe.ingest(project_id, mid2, имя, кусок["текст"].encode("utf-8"))
@@ -853,7 +893,8 @@ class IntakeService:
         return next((r for r in подходят if (r.get("label") or None) == метка),
                     подходят[0] if подходят else None)
 
-    def _meeting_for(self, project_id: int, iso_date: str, имя: str = "", строгое: bool = False) -> int:
+    def _meeting_for(self, project_id: int, iso_date: str, имя: str = "", строгое: bool = False,
+                     источник_даты: str = "", время_начала: str = "") -> int:
         """Встреча дня. Несколько встреч одного дня различаются временем в именах файлов (записка 05.11.2026, п. 6):
         выгрузка ВКС рядом с записью прикрепляется к встрече своей записи, а не к первой за день. Название — тема из
         имени файла (пункт 2 плана, 08.11.2026), само имя файла — отдельным полем.
@@ -871,7 +912,8 @@ class IntakeService:
             if self._по_времени(r["id"], имя, строгое=строгое):
                 return r["id"]
         return self.s.insert("meetings", project_id=project_id, date=iso_date,
-                             label=тема_из_приёмника(имя) or None, file_name=имя)
+                             label=тема_из_приёмника(имя) or None, file_name=имя, date_source=источник_даты,
+                             start_time=время_начала)
 
     def _по_времени(self, mid: int, имя: str, строгое: bool = False) -> bool:
         """Та же встреча по времени: время в имени нового файла против времён источников встречи. Нет времени хотя

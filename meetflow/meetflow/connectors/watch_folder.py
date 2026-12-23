@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -77,6 +78,153 @@ def дата_по_времени(файл: Path, сегодня: date | None = N
     return изменён.date()
 
 
+def _время_из_строки(текст: str) -> str | None:
+    """«ЧЧ:ММ» из строки метаданных: «2026-12-21T15:24:00», «2026-12-21 15:24», «2026-12-21 15.24»."""
+    m = re.search(r"[T\s](\d{1,2}):(\d{2})", текст or "")
+    if not m:
+        m = re.search(r"[T\s](\d{1,2})\.(\d{2})(?=$|[\sZ])", текст or "")
+    if not m:
+        return None
+    ч, м_ = int(m.group(1)), int(m.group(2))
+    if ч > 23 or м_ > 59:
+        return None
+    return f"{ч:02d}:{м_:02d}"
+
+
+def _дата_время_из_строки(текст: str, сегодня: date | None = None) -> tuple[date | None, str | None]:
+    """Дата (и время, если записано) из строки метаданных: «2026-12-21», «2026-12-21T15:24:00Z»,
+    «21.12.2026 15:24». Будущий день — None (сбитые часы)."""
+    s = (текст or "").strip("\x00 \t\r\n")
+    if not s:
+        return None, None
+    из: date | None = None
+    m = re.match(r"(\d{4})[-/.](\d{2})[-/.](\d{2})", s)
+    if m:
+        try:
+            из = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            из = None
+    if из is None:
+        m = re.match(r"(\d{1,2})[./-](\d{1,2})[./-](\d{4})", s)
+        if m:
+            try:
+                из = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            except ValueError:
+                из = None
+    if из is None:
+        return None, None
+    сегодня = сегодня or date.today()
+    if из > сегодня:
+        return None, None
+    return из, _время_из_строки(s)
+
+
+def _id3_дата_время(голова: bytes, сегодня: date | None) -> tuple[date | None, str | None]:
+    """ID3v2 (mp3; wav с ID3-чанком): TDRC (дата, может с временем), TYER+TDAT (только дата)."""
+    размер = ((голова[6] & 0x7F) << 21) | ((голова[7] & 0x7F) << 14) | ((голова[8] & 0x7F) << 7) | (голова[9] & 0x7F)
+    из: date | None = None
+    время: str | None = None
+    год: int | None = None
+    день: str | None = None
+    off, end = 10, min(10 + размер, len(голова))
+    while off < end - 10:
+        fid = голова[off:off + 4]
+        if not fid.isalpha():
+            break
+        фразмер = (голова[off + 4] << 24) | (голова[off + 5] << 16) | (голова[off + 6] << 8) | голова[off + 7]
+        if фразмер <= 0:
+            break
+        текст = голова[off + 10:off + 10 + фразмер][1:].decode("latin-1", "replace").strip("\x00 ")
+        if fid == b"TDRC":
+            из, время = _дата_время_из_строки(текст, сегодня)
+            if из:
+                break
+        elif fid == b"TYER" and текст[:4].isdigit():
+            год = int(текст[:4])
+        elif fid == b"TDAT" and текст[:4].isdigit():
+            день = текст[:4]
+        off += 10 + фразмер
+    if из is None and год and день and len(день) == 4:
+        try:
+            из = date(год, int(день[:2]), int(день[2:]))   # TDAT v2.3 — «ДДММ»
+        except ValueError:
+            из = None
+        if из is not None:
+            сегодня = сегодня or date.today()
+            if из > сегодня:
+                из = None
+    return из, время
+
+
+def _mp4_дата_время(файл: Path, сегодня: date | None) -> tuple[date | None, str | None]:
+    """MP4/M4A: атом ©day в moov.udta.meta.ilst (строка даты/времени); moov бывает и в конце файла."""
+    try:
+        размер = файл.stat().st_size
+        with файл.open("rb") as fh:
+            куски = [fh.read(1024 * 1024)]
+            if размер > 1024 * 1024:
+                fh.seek(max(0, размер - 1024 * 1024))
+                куски.append(fh.read(1024 * 1024))
+    except OSError:
+        return None, None
+    for кусок in куски:
+        i = кусок.find(b"\xa9day")
+        if i < 0:
+            continue
+        pos = i + 4
+        if pos + 16 > len(кусок):
+            continue
+        длина = int.from_bytes(кусок[pos:pos + 4], "big")
+        if 16 <= длина <= 4096 and кусок[pos + 4:pos + 8] == b"data":
+            текст = кусок[pos + 16:pos + длина].decode("utf-8", "replace")
+        else:
+            текст = кусок[pos:pos + 64].decode("utf-8", "replace")
+        из, время = _дата_время_из_строки(текст, сегодня)
+        if из:
+            return из, время
+    return None, None
+
+
+def дата_время_из_метаданных(файл: Path, сегодня: date | None = None) -> tuple[date | None, str | None]:
+    """Дата и время записи из собственных метаданных файла — для любых записывающих устройств (правило 23.12.2026:
+    дату и время ищем и проверяем везде — и в имени, и в метаданных). Поддержано: ID3v2 (mp3: TDRC с временем,
+    TYER+TDAT), MP4/M4A (iTunes ©day), Vorbis DATE= (ogg/flac), WAV INFO ICRD. Нет/бессмысленно/будущее —
+    (None, None): вызывающий идёт дальше по цепочке (имя файла → папка → метаданные → время файла)."""
+    try:
+        with файл.open("rb") as fh:
+            голова = fh.read(256 * 1024)
+    except OSError:
+        return None, None
+    if голова[:3] == b"ID3":
+        из, время = _id3_дата_время(голова, сегодня)
+        if из:
+            return из, время
+    if b"ftyp" in голова[:64] or файл.suffix.lower() in (".m4a", ".mp4", ".mov", ".3gp"):
+        из, время = _mp4_дата_время(файл, сегодня)
+        if из:
+            return из, время
+    i = голова.find(b"DATE=")                       # Vorbis (ogg, flac): DATE=2026-12-21
+    if i >= 0:
+        текст = голова[i + 5:i + 5 + 40].split(b"\x00")[0].split(b"\n")[0].decode("utf-8", "replace")
+        из, время = _дата_время_из_строки(текст, сегодня)
+        if из:
+            return из, время
+    i = голова.find(b"ICRD")                        # WAV INFO: ICRD + размер(4, LE) + текст
+    if i >= 0 and i + 8 <= len(голова):
+        длина = int.from_bytes(голова[i + 4:i + 8], "little")
+        if 0 < длина <= 64:
+            текст = голова[i + 8:i + 8 + длина].decode("utf-8", "replace")
+            из, время = _дата_время_из_строки(текст, сегодня)
+            if из:
+                return из, время
+    return None, None
+
+
+def дата_из_метаданных(файл: Path, сегодня: date | None = None) -> date | None:
+    """Только день из метаданных (обёртка над дата_время_из_метаданных; прежнее имя оставлено)."""
+    return дата_время_из_метаданных(файл, сегодня)[0]
+
+
 def check_folder_path(path: Path, home: Path | None = None) -> None:
     p = path.resolve()
     home = (home or Path.home()).resolve()
@@ -97,6 +245,48 @@ class IntakeItem:
     path: Path
     meeting_date: date
     digest: str
+    источник_даты: str = ""   # откуда взята дата встречи: имя файла / папка / метаданные файла / время файла (23.12.2026)
+    время_начала: str = ""    # «ЧЧ:ММ» начала записи из имени/метаданных (23.12.2026); пусто — неизвестно
+
+
+def время_из_имени(имя: str) -> str | None:
+    """«ЧЧ:ММ» из имени файла рядом с датой («… 24.11.2026 16.34.m4a») — если есть; иначе None."""
+    без = re.sub(r"\d{1,2}[._-]\d{1,2}[._-]\d{2,4}|\d{4}[-_.]\d{2}[-_.]\d{2}", " ", имя or "")
+    m = re.search(r"(?:^|[\s_\-.,])([0-2]?\d)[.:_-]([0-5]\d)(?=$|[\s_\-.,])", без)
+    if not m:
+        return None
+    ч, м_ = int(m.group(1)), int(m.group(2))
+    if ч > 23:
+        return None
+    return f"{ч:02d}:{м_:02d}"
+
+
+def дата_время_файла(файл: Path, сегодня: date | None = None,
+                     по_времени: bool = True) -> tuple[date | None, str | None, str]:
+    """Дата и время записи файла по единой цепочке (правило владелицы 23.12.2026: дату и время ищем и проверяем
+    ВЕЗДЕ — и в имени, и в метаданных; записи приходят с разных устройств): имя файла (дата+время) → имя папки →
+    метаданные файла (ID3, MP4 ©day, DATE=, ICRD) → время файла (правдоподобное). Одна функция на проход приёмника
+    и на предпросмотр папки — точка контроля тегов и метаданных для всех устройств."""
+    d = single_date(файл.name, сегодня)
+    if d:
+        return d, время_из_имени(файл.name), "имя файла"
+    d = single_date(файл.parent.name, сегодня)
+    if d:
+        return d, None, "папка"
+    d, t = дата_время_из_метаданных(файл, сегодня)
+    if d:
+        return d, t, "метаданные файла"
+    if по_времени:
+        d = дата_по_времени(файл, сегодня)
+        if d:
+            return d, None, "время файла"
+    return None, None, ""
+
+
+def дата_файла(файл: Path, сегодня: date | None = None, по_времени: bool = True) -> tuple[date | None, str]:
+    """Только день по единой цепочке (обёртка над дата_время_файла для предпросмотра и прежних вызовов)."""
+    d, _, источник = дата_время_файла(файл, сегодня, по_времени)
+    return d, источник
 
 
 @dataclass
@@ -138,15 +328,13 @@ class FolderIntake:
                 self._sizes[f] = size
                 res.waiting.append(f.name)
                 continue
-            d = single_date(f.name, self.today) or single_date(f.parent.name, self.today)
-            if d is None and self.дата_по_времени:
+            d, время_начала, источник = дата_время_файла(f, self.today, self.дата_по_времени)
+            if d is not None and источник == "время файла":
                 # Дата по времени файла (16.11.2026): записи с рекордера и из переговорки приходят с названием по теме,
                 # без даты, и правило «дата только из имени» оставляло их в папке навсегда (12.11 и 16.11 — по пять
                 # файлов). Время изменения файла — это день записи; берём его, если оно правдоподобно.
                 # 26.11.2026: правило гейтится флагом (раньше scan игнорировал флаг) — выключатель реально работает.
-                d = self._дата_по_времени(f)
-                if d is not None:
-                    res.дата_по_времени.append(f.name)
+                res.дата_по_времени.append(f.name)
             if d is None:
                 if f.name not in self._reported_no_date:
                     self._reported_no_date.add(f.name)
@@ -157,7 +345,7 @@ class FolderIntake:
                 res.duplicates.append(f.name)
                 self.done(f)
                 continue
-            res.ready.append(IntakeItem(f, d, dg))
+            res.ready.append(IntakeItem(f, d, dg, источник, время_начала))
         return res
 
     def stopped(self, path: Path) -> Path:
