@@ -782,7 +782,17 @@ class IntakeService:
         if len(куски) < 2:
             return []
         дата = (self.s.get("meetings", mid) or {}).get("date") or ""
-        self.s.update("sources", sid, text=куски[0]["текст"])      # первая встреча — в исходной записи
+        # 23.12.2026 (блок теневого контроля): после деления записи на встречи в meta первой части — длина ЧАСТИ,
+        # а не всей записи; иначе сборка первой встречи видит «метка 12:50 из 36 мин» и ложно ставит карточку
+        # «Неполная расшифровка» (встреча 91: 13 из 36 мин, хотя остальное ушло во встречу 92).
+        try:
+            _мета1 = json.loads((self.s.get("sources", sid) or {}).get("meta") or "{}")
+        except (TypeError, ValueError):
+            _мета1 = {}
+        _конец1 = float(куски[0].get("конец_с") or 0)
+        if _конец1 > 0:
+            _мета1["media_seconds"] = _конец1
+        self.s.update("sources", sid, text=куски[0]["текст"], meta=json.dumps(_мета1, ensure_ascii=False))  # первая встреча — в исходной записи
         новые: list[int] = []
         for i, кусок in enumerate(куски[1:], start=2):
             метка = (f"{тема} · {peregovorka.ччммсс(кусок['начало_с']).replace(':', '-')}"
