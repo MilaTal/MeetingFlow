@@ -11,7 +11,7 @@ import re
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from .obshchee import COOKIE, Ctx
+from .obshchee import COOKIE, Ctx, _TEK_USER
 
 # Адреса ERP: всё, что начинается так, — данные; до входа (когда вход включён) отдаются только открытые ручки входа
 ERP_PREFIXES = ("/auth", "/users", "/meetings", "/tasks", "/badges", "/units", "/project-status", "/search",
@@ -29,6 +29,17 @@ def mount(app: FastAPI, **parts) -> Ctx:
     ctx = Ctx(**parts)
     ctx.app = app
     app.state.erp = ctx
+
+    @app.middleware("http")
+    async def _tek_user(request: Request, call_next):
+        """Текущий пользователь запроса (23.12.2026, закрытые проекты): `meeting_or_404` и списки записей не имеют
+        `request` под рукой, а доступ к закрытому проекту зависит от роли. Сбой личности не роняет запрос."""
+        try:
+            _TEK_USER.set(ctx.user(request))
+        except Exception:  # noqa: BLE001
+            _TEK_USER.set(None)
+        return await call_next(request)
+
     r = APIRouter()
     from . import karkas, komanda, portal_vhod
     komanda.mount(r, ctx)

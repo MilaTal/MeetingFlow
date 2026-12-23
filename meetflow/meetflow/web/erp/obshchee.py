@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import threading
@@ -23,6 +24,9 @@ from fastapi import HTTPException, Request
 from ...core.store import Store, now
 
 ADMIN_ROLES = {"project_admin", "super_admin"}
+# Текущий пользователь запроса (ставит middleware слоя ERP): нужен точкам, где `request` не доходит
+# (`meeting_or_404`), чтобы проверять доступ к закрытому проекту без смены сигнатур у половины вызовов.
+_TEK_USER: contextvars.ContextVar[dict | None] = contextvars.ContextVar("mf_tek_user", default=None)
 # Решение владелицы 06.11.2026 (файл 20, вопрос 2): личный пароль только у суперадмина, администраторы входят по общему.
 SHARED_PASSWORD_ROLES = {"member", "director", "project_admin"}
 РОЛЬ_СЛОВАМИ = {"super_admin": "суперадмин", "project_admin": "администратор", "director": "директор",
@@ -142,20 +146,63 @@ class Ctx:
     def name(u: dict | None) -> str:
         return (u or {}).get("full_name") or (u or {}).get("login") or "система"
 
+    # ------------------------------------------------------------------ закрытые проекты (23.12.2026)
+    # Решение владелицы 23.12.2026: проект «Переговорка — каб.205» доступен только супер-админу и гендиректору
+    # (роль учётки `director`); ограничение на весь проект: список проектов, встречи, протоколы, задачи, источники.
+    # Механика делегирования права отдельным пользователям — отдельная задача (слово владелицы 23.12).
+    # Состав закрытых проектов — в `projects.access_roles` (JSON-список ролей; пусто — проект открыт всем).
+    def zagruzka_dostupa(self, pid: int | None) -> list[str]:
+        """Роли, которым проект открыт; пусто — проект открыт всем."""
+        p = self.store.get("projects", pid or 0) or {}
+        raw = (p.get("access_roles") or "").strip()
+        if not raw:
+            return []
+        try:
+            val = json.loads(raw)
+        except ValueError:
+            return []
+        return [str(x) for x in val] if isinstance(val, list) else []
+
+    def dostupen_proekt(self, u: dict | None, pid: int | None) -> bool:
+        """Проект доступен пользователю: нет ограничения — всем; иначе супер-админ всегда, остальные — по ролям."""
+        if not self.zagruzka_dostupa(pid):
+            return True
+        if not u:
+            return False
+        return u.get("role") == "super_admin" or u.get("role") in self.zagruzka_dostupa(pid)
+
+    def tekuser(self) -> dict | None:
+        """Текущий пользователь запроса (ставит middleware слоя ERP); None — никто."""
+        return _TEK_USER.get()
+
+    def zapreshchyone_ids(self, u: dict | None) -> list[int]:
+        """Идентификаторы проектов, закрытых для данного пользователя (для «Все проекты» и списков записей)."""
+        return [p["id"] for p in self.store.q(
+            "SELECT id FROM projects WHERE COALESCE(deleted,0)=0 "
+            "AND access_roles IS NOT NULL AND access_roles != ''")
+            if not self.dostupen_proekt(u, p["id"])]
+
     # ------------------------------------------------------------------ проект
     def project(self, request: Request) -> int | None:
-        """Выбранный проект: номер или None («Все проекты»). Нет заголовка — тоже «Все проекты»."""
+        """Выбранный проект: номер или None («Все проекты»). Нет заголовка — тоже «Все проекты».
+        Закрытый проект для чужой роли — 403 (23.12.2026)."""
         raw = (request.headers.get("x-project-id") or request.query_params.get("project_id") or "").strip()
         if not raw or not raw.isdigit() or raw == "0":
             return None
         pid = int(raw)
-        return pid if self.store.get("projects", pid) else None
+        if not self.store.get("projects", pid):
+            return None
+        if not self.dostupen_proekt(self.user(request), pid):
+            raise HTTPException(403, "Проект закрыт для вашей роли")
+        return pid
 
     def project_for_create(self, request: Request) -> int:
         """Создать встречу, задачу или источник можно только в конкретном проекте."""
         pid = self.project(request)
         if pid is None:
-            rows = self.store.q("SELECT id FROM projects WHERE COALESCE(archived,0)=0 ORDER BY id")
+            u = self.user(request)
+            rows = [r for r in self.store.q("SELECT id FROM projects WHERE COALESCE(archived,0)=0 ORDER BY id")
+                    if self.dostupen_proekt(u, r["id"])]
             if len(rows) == 1:
                 return rows[0]["id"]
             raise HTTPException(400, "Выберите проект вверху левой панели: «Все проекты» показывают, но не заводят.")
@@ -206,14 +253,27 @@ class Ctx:
         return f"{a} – {b}" if b else a
 
     def scope_sql(self, request: Request, col: str = "project_id") -> tuple[str, tuple]:
+        """Отбор записей по выбранному проекту. В режиме «Все проекты» (и внутри выбранного) закрытые для роли
+        проекты исключаются (23.12.2026): записи «Переговорка — каб.205» не попадают в списки чужой роли."""
         ids = self.family(self.project(request))
-        if not ids:
-            return "", ()
-        return f" AND {col} IN ({','.join('?' * len(ids))})", tuple(ids)
+        args: tuple = ()
+        extra = ""
+        if ids:
+            extra = f" AND {col} IN ({','.join('?' * len(ids))})"
+            args = tuple(ids)
+        zapr = self.zapreshchyone_ids(self.user(request))
+        if zapr:
+            extra += f" AND ({col} IS NULL OR {col} NOT IN ({','.join('?' * len(zapr))}))"
+            args = args + tuple(zapr)
+        return extra, args
 
     def meeting_or_404(self, mid: int) -> dict:
         m = self.store.get("meetings", mid)
         if not m or m.get("deleted_at"):
+            raise HTTPException(404, "Встреча не найдена")
+        # Прямое обращение к встрече закрытого проекта — 404, а не данные (23.12.2026); пользователь берётся
+        # из middleware слоя (текущий запрос), иначе пришлось бы менять сигнатуру у половины вызовов.
+        if not self.dostupen_proekt(self.tekuser(), m.get("project_id")):
             raise HTTPException(404, "Встреча не найдена")
         return m
 

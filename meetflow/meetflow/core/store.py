@@ -26,7 +26,10 @@ SCHEMA: dict[str, dict[str, str]] = {
                  "archived": "INTEGER DEFAULT 0", "parent_id": "INTEGER",
                  # «Общие встречи» — служебный проект встреч без проекта; удалённый проект скрыт везде (Доработка 2,
                  # 28.10.2026): его встречи уходят в «Общие встречи», запись остаётся для истории
-                 "general": "INTEGER DEFAULT 0", "deleted": "INTEGER DEFAULT 0"},
+                 "general": "INTEGER DEFAULT 0", "deleted": "INTEGER DEFAULT 0",
+                 # закрытый проект (23.12.2026, «Переговорка — каб.205»): JSON-список ролей, которым проект
+                 # открыт; пусто — открыт всем.SUPERADMIN открыт всегда. Механика делегирования — отдельная задача
+                 "access_roles": "TEXT DEFAULT ''"},
     "meetings": {"id": "INTEGER PRIMARY KEY", "project_id": "INTEGER", "date": "TEXT", "label": "TEXT",
                  "protocol_md": "TEXT", "protocol_built_at": "TEXT", "built_from": "TEXT DEFAULT '[]'",
                  "leader": "TEXT", "review_notes": "TEXT DEFAULT '[]'",

@@ -754,8 +754,13 @@ def create_app(theme_name: str | None = None, db_path: str | None = None, journa
         return theme.todo()
 
     @app.get("/api/projects")
-    def projects():
+    def projects(request: Request):
+        # закрытые проекты (23.12.2026) в справочнике не видны чужой роли — тот же фильтр, что у списка ERP
+        ctx = getattr(app.state, "erp", None)
+        u = ctx.user(request) if ctx else None
         rows = store.q("SELECT id, name, theme, aliases, active, archived, parent_id FROM projects ORDER BY name")
+        if ctx:
+            rows = [r for r in rows if ctx.dostupen_proekt(u, r["id"])]
         for r in rows:
             try:
                 r["aliases"] = json.loads(r.get("aliases") or "[]")

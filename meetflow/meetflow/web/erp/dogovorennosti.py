@@ -81,7 +81,8 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
         projects = {p["id"]: p["name"] for p in store.q("SELECT id, name FROM projects")}
         # Фильтр проекта (вид ERP `podproekty.фильтр`): при выбранном проекте — «Весь проект X», его подпроекты и «без
         # подпроекта»; при «Все проекты» — проекты и подпроекты подписью «Проект – Подпроект» (многопроектность MeetFlow)
-        live = [p for p in store.q("SELECT id, parent_id FROM projects WHERE COALESCE(archived,0)=0")]
+        live = [p for p in store.q("SELECT id, parent_id FROM projects WHERE COALESCE(archived,0)=0")
+                if ctx.dostupen_proekt(u, p["id"])]
         fam = ctx.family(pid) if pid else []
         if pid:
             label_ids = {ctx.project_names(i)[1]: i for i in fam if i != pid and ctx.project_names(i)[1]}
@@ -113,6 +114,13 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
         elif pid:
             where.append(f"u.project_id IN ({','.join('?' * len(fam))})")
             args += fam
+        else:
+            # «Все проекты»: закрытые для роли проекты исключаются (23.12.2026) — иначе их договорённости
+            # попадали в реестр и поиск чужой роли
+            zapr = ctx.zapreshchyone_ids(u)
+            if zapr:
+                where.append(f"(u.project_id IS NULL OR u.project_id NOT IN ({','.join('?' * len(zapr))}))")
+                args += zapr
         rows = store.q("SELECT u.*, m.date AS mdate FROM units u LEFT JOIN meetings m ON m.id=u.meeting_id WHERE "
                        + " AND ".join(where) + " ORDER BY COALESCE(m.date,'') DESC, u.id", tuple(args))
         status_map = {t["id"]: t["status"] for t in store.q("SELECT id, status FROM tasks")}
@@ -370,7 +378,11 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
     # ------------------------------------------------------------------ поиск
     def project_ids(request: Request) -> list[int]:
         pid = ctx.project(request)
-        return [pid] if pid else [p["id"] for p in store.q("SELECT id FROM projects WHERE COALESCE(archived,0)=0")]
+        if pid:
+            return [pid]
+        u = ctx.user(request)
+        return [p["id"] for p in store.q("SELECT id FROM projects WHERE COALESCE(archived,0)=0")
+                if ctx.dostupen_proekt(u, p["id"])]
 
     def kind_label(t: str) -> str:
         return {"protocol": "Протокол встречи", "source": "Источник", "task": "Задача", "unit": "Из записи встречи"}.get(t, t)

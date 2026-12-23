@@ -155,7 +155,9 @@ def mount(r: APIRouter, ctx: Ctx) -> None:
         """Выбор проекта вверху левой панели: проект, под ним подпроекты, «Все проекты» (многопроектность — разрешённое
         отличие от ERP). Архивные не показываются; подпроект архивного проекта — тоже."""
         rows = store.q("SELECT id, name, parent_id, archived, general FROM projects WHERE COALESCE(deleted,0)=0")
-        live = [r for r in rows if not r.get("archived")]
+        # закрытые проекты (23.12.2026) в выборе не показываются: список — тот же фильтр доступа, что у записей
+        u = ctx.user(request)
+        live = [r for r in rows if not r.get("archived") and ctx.dostupen_proekt(u, r["id"])]
         n = {r["project_id"]: r["n"] for r in store.q("SELECT project_id, COUNT(*) AS n FROM meetings "
                                                      "WHERE deleted_at IS NULL GROUP BY project_id")}
         # «Общие встречи» — первой строкой (Доработка 2, 28.10.2026), дальше проекты деревом
