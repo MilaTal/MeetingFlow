@@ -205,13 +205,18 @@ def общая_папка(store, project_id: int, папка: Path) -> bool:
     return any(x in имя for x in _ОБЩАЯ_ПО_ИМЕНИ)
 
 
-def папки_других(store, project_id: int) -> list[Path]:
+def папки_других(store, project_id: int, своя_папка: Path | str | None = None) -> list[Path]:
     """Приёмники других проектов — их подпапки обходит свой проект, владелец общей папки их не берёт.
 
     27.11.2026 (рецидив «запись в корне не забрана», 3-й раз): общая папка MeetFlow поднята на корень
     «Протоколы встреч», чтобы забирать файлы, положенные в корень. Подпапки соседних систем (ERP «Производство
     встречи», Планёрка) и других проектов MeetFlow обходятся своими системами — владелец корня их пропускает.
-    Список соседних систем — настройка `watch_skip_folders` (общая, project_id NULL), пути через JSON-массив."""
+    Список соседних систем — настройка `watch_skip_folders` (общая, project_id NULL), пути через JSON-массив.
+
+    23.12.2026 (блокировка приёма «Переговорки»): `своя_папка` — папка этого проекта; папка, которая СОДЕРЖИТ её
+    (родительская: корень «Протоколы встреч» проекта «Общие встречи» для вложенной «Переговорка — каб.205»),
+    «другой» не считается. Иначе `под_другим` видел корень в списке других и молча пропускал ВСЕ файлы вложенной
+    папки: проход 09:52 23.12 показал 25 файлов только в `дата_по_времени`, а waiting/ingested/duplicates — пусто."""
     out = []
     for r in store.q("SELECT project_id, value FROM settings WHERE key='watch_folder' AND project_id IS NOT NULL"):
         if r["project_id"] == project_id:
@@ -231,6 +236,20 @@ def папки_других(store, project_id: int) -> list[Path]:
     for v in skip:
         if v:
             out.append(Path(str(v)))
+    if своя_папка:
+        try:
+            своя = Path(своя_папка).resolve()
+        except OSError:
+            своя = Path(своя_папка)
+
+        def _содержит_нашу(д: Path) -> bool:
+            try:
+                своя.relative_to(д.resolve())
+                return True
+            except (ValueError, OSError):
+                return False
+
+        out = [д for д in out if not _содержит_нашу(д)]
     return out
 
 
