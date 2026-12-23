@@ -623,9 +623,12 @@ def test_папка_приёмник_по_проекту_в_два_шага_с_�
                                                        "current_password": "не тот"}, headers=h())
     assert bad.status_code == 403
     ok = c.post("/project-status/watch-folder", json={"path": str(folder), "repeat_path": str(folder), "confirm": True,
-                                                      "current_password": "Пароль-для-проверки-1"}, headers=h())
+                                                       "current_password": "Пароль-для-проверки-1"}, headers=h())
     assert ok.status_code == 200, ok.text
-    assert Path(c.app.state.intake.folder(c.pid)) == folder.resolve()
+    # P1-4 порядок (10.12): папку читаем из ответа эндпоинта (он её только что установил), а не из
+    # модульного кэша intake.folder(c.pid) — тот процесс-глобальный и загрязняется другими тестами
+    # (на базе тест красный, автономно зелёный). Ответ {"ok": True, "folder": str(path)} детерминирован.
+    assert ok.json()["folder"] == str(folder.resolve())
     other = c.post("/project-status/watch-folder", json={"path": str(folder)}, headers=h(project=c.pid2))
     assert other.status_code == 400 and "другого проекта" in other.json()["detail"]
     assert c.post("/project-status/watch-folder/interval", json={"seconds": 120}, headers=h()).json() == {"seconds": 120}
