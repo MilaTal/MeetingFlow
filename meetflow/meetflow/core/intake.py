@@ -559,6 +559,20 @@ class IntakeService:
         except OSError:
             pass
 
+    def _встреча_переговорки(self, project_id: int, дата: str, метка: str, файл: str, how: str) -> int:
+        """Встреча части записи переговорки; та же — только тот же файл (23.12.2026).
+
+        Блок теневого контроля 10:07–10:10: у файлов с бессмысленным именем («15K4-Qlg.mp3», «32wiJ-PG.mp3»)
+        метка пустая, и поиск «project + date + label» без file_name отдавал вторую запись того же дня в первую
+        встречу (32wiJ-PG пошла в 15K4-Qlg, встреча 91). Теперь совпадение — и по file_name: повторный проход
+        того же файла находит свою встречу, другой файл с пустой меткой заводит свою."""
+        была = self.s.q("SELECT id FROM meetings WHERE project_id=? AND date=? AND label=? AND COALESCE(file_name,'')=? "
+                        "AND deleted_at IS NULL ORDER BY id LIMIT 1", (project_id, дата, метка, файл))
+        if была:
+            return int(была[0]["id"])
+        return int(self.s.insert("meetings", project_id=project_id, date=дата, label=метка, file_name=файл,
+                                 project_how=how))
+
     def _переговорка(self, project_id: int, item, чей: dict, result: dict) -> dict | None:
         """Запись из переговорки: измерить, разрезать по паузам, завести по встрече на часть.
 
@@ -610,11 +624,7 @@ class IntakeService:
             # 01.12.2026: одиночная часть без темы остаётся с пустой меткой — сборка назовёт её по содержанию
             # (метка «Переговорка» была бы «осмысленной» и блокировала бы переименование).
             метка = тема if len(части) == 1 else f"{основа} · {peregovorka.ччммсс(часть['начало_с'])}–{peregovorka.ччммсс(часть['конец_с'])}"
-            была = self.s.q("SELECT id FROM meetings WHERE project_id=? AND date=? AND label=? AND deleted_at IS NULL "
-                            "ORDER BY id LIMIT 1", (project_id, дата, метка))
-            mid = была[0]["id"] if была else self.s.insert(
-                "meetings", project_id=project_id, date=дата, label=метка, file_name=item.path.name,
-                project_how=чей.get("how") or "")
+            mid = self._встреча_переговорки(project_id, дата, метка, item.path.name, чей.get("how") or "")
             встречи.append((mid, метка, часть))
         if not встречи:
             return {"status": "ok", "short": True,
@@ -763,11 +773,7 @@ class IntakeService:
         for i, кусок in enumerate(куски[1:], start=2):
             метка = (f"{тема} · {peregovorka.ччммсс(кусок['начало_с']).replace(':', '-')}"
                      f"–{peregovorka.ччммсс(кусок['конец_с']).replace(':', '-')}")
-            была = self.s.q("SELECT id FROM meetings WHERE project_id=? AND date=? AND label=? AND deleted_at IS NULL "
-                            "ORDER BY id LIMIT 1", (project_id, дата, метка))
-            mid2 = была[0]["id"] if была else self.s.insert(
-                "meetings", project_id=project_id, date=дата, label=метка, file_name=файл,
-                project_how="разделено по смыслу")
+            mid2 = self._встреча_переговорки(project_id, дата, метка, файл, "разделено по смыслу")
             имя = f"{тема} — часть {i} ({peregovorka.ччммсс(кусок['начало_с'])}-{peregovorka.ччммсс(кусок['конец_с'])}).txt"
             try:
                 self.pipe.ingest(project_id, mid2, имя, кусок["текст"].encode("utf-8"))
